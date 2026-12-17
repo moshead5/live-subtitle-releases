@@ -12,6 +12,7 @@ if sys.stderr is None:
 import torch  # noqa: F401, I001
 
 import base64
+import faulthandler
 import json
 import tempfile
 import threading
@@ -1857,6 +1858,22 @@ def log_crash(kind, error, tb):
     gpu.log("[앱 오류] v" + VERSION + "\n" + "".join(traceback.format_exception(kind, error, tb)))
 
 
+def watch_freeze(window):
+    """화면이 10초 넘게 멈추면, 그 순간 어디에서 멈췄는지 autosave/freeze.txt에 남긴다."""
+    try:
+        AUTOSAVE.mkdir(parents=True, exist_ok=True)
+        file = open(AUTOSAVE / "freeze.txt", "w", encoding="utf-8")
+        file.write(f"v{VERSION}\n")
+        file.flush()
+        faulthandler.enable(file)
+    except (OSError, RuntimeError, ValueError):
+        return
+    window.freeze_file = file  # 열린 채로 두어야 멈춘 순간에도 쓸 수 있다
+    window.freeze_timer = QTimer(window, interval=1000)
+    window.freeze_timer.timeout.connect(lambda: faulthandler.dump_traceback_later(10, file=file))
+    window.freeze_timer.start()
+
+
 def main():
     sys.excepthook = log_crash
     if len(sys.argv) == 4 and sys.argv[1] == "--gpuprobe":
@@ -1874,6 +1891,7 @@ def main():
     app = make_app()
     w = Window()
     w.show()
+    watch_freeze(w)
     QTimer.singleShot(3000, updater.started_ok)
     QTimer.singleShot(1000, w.check_update)
     threading.Thread(target=core.clean_leftovers, daemon=True).start()

@@ -1,9 +1,9 @@
 {
-  "version": "1.9.2",
+  "version": "1.9.3",
   "runtime": 1,
-  "file": "app-1.9.2.zip",
-  "notes": "앱을 다시 켠 뒤 '다시 맞추기'를 하면 자막 끝이 늘어나던 문제 수정",
-  "sha256": "bd0cbabcffadf5c70ac6904a2b9751221d1bf851db2427d53c9573e887091597",
+  "file": "app-1.9.3.zip",
+  "notes": "화면이 멈추면 원인을 기록하는 기능 추가",
+  "sha256": "9c6190ae0cb4e07829a4d3422dfc6223899f4bf76ab40460cef0da90aac5c8d6",
   "exe_url": "",
   "exe_sha256": ""
 }
