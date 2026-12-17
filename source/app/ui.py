@@ -1,0 +1,490 @@
+"""화면 부품: 테마, 영상 미리보기, 타임라인."""
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtWidgets import QLineEdit, QWidget
+
+import core
+
+RES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).as_posix()
+DARK = dict(bg="#15171b", panel="#1d2026", field="#262a31", line="#343943", text="#e9ebee",
+            dim="#949ba7", accent="#37b894", on_accent="#08221a", hover="#2f343d",
+            review="#4a3b14", review_text="#ffd66b", select="#24483e",
+            wave="#4b5361", play="#ff6b57")
+LIGHT = dict(bg="#f2f3f5", panel="#ffffff", field="#f5f6f8", line="#d5d9df", text="#1c1f24",
+             dim="#646c78", accent="#12805f", on_accent="#ffffff", hover="#e7eaee",
+             review="#fff0c2", review_text="#7a5600", select="#cfe9e0",
+             wave="#b9c0ca", play="#d8402a")
+
+
+def qss(c):
+    return """
+* {{ color: {text}; font-size: 10pt; }}
+QMainWindow, QDialog, QMessageBox {{ background: {bg}; }}
+QFrame#panel {{ background: {panel}; border: 1px solid {line}; border-radius: 8px; }}
+QLabel {{ background: transparent; border: none; }}
+QLabel#title {{ font-size: 15pt; font-weight: 700; }}
+QLabel#head {{ font-weight: 700; }}
+QLabel#dim {{ color: {dim}; }}
+QPushButton, QToolButton {{ background: {field}; border: 1px solid {line}; border-radius: 6px; padding: 6px 12px; }}
+QPushButton:hover, QToolButton:hover {{ background: {hover}; }}
+QPushButton:disabled, QToolButton:disabled {{ color: {dim}; background: {panel}; }}
+QPushButton:focus {{ border-color: {accent}; }}
+QPushButton#primary {{ background: {accent}; border-color: {accent}; color: {on_accent}; font-weight: 700; padding: 8px 18px; }}
+QPushButton#primary:disabled {{ background: {field}; border-color: {line}; color: {dim}; }}
+QPushButton:checked {{ border-color: {accent}; }}
+QPlainTextEdit, QLineEdit, QComboBox, QSpinBox {{ background: {field}; border: 1px solid {line}; border-radius: 6px; padding: 5px 7px; selection-background-color: {accent}; selection-color: {on_accent}; }}
+QPlainTextEdit:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {accent}; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox::down-arrow {{ image: url("{res}/arrow.png"); width: 12px; height: 12px; }}
+QComboBox QAbstractItemView {{ background: {panel}; border: 1px solid {line}; selection-background-color: {select}; selection-color: {text}; }}
+QTableWidget {{ background: {panel}; border: none; gridline-color: {line}; selection-background-color: {select}; selection-color: {text}; outline: none; }}
+QTableWidget QLineEdit {{ border-radius: 0; padding: 0 4px; }}
+QHeaderView {{ background: {panel}; border: none; }}
+QHeaderView::section {{ background: {panel}; color: {dim}; border: none; border-bottom: 1px solid {line}; padding: 6px; }}
+QTableCornerButton::section {{ background: {panel}; border: none; }}
+QProgressBar {{ background: {field}; border: none; border-radius: 3px; max-height: 6px; min-height: 6px; }}
+QProgressBar::chunk {{ background: {accent}; border-radius: 3px; }}
+QScrollBar:vertical {{ background: transparent; width: 11px; }}
+QScrollBar::handle:vertical {{ background: {line}; border-radius: 5px; min-height: 28px; }}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; height: 0; }}
+QScrollBar:horizontal {{ height: 0; }}
+QCheckBox::indicator {{ width: 15px; height: 15px; border: 1px solid {dim}; border-radius: 4px; background: {field}; }}
+QCheckBox::indicator:checked {{ image: url("{res}/check.png"); background: {accent}; border-color: {accent}; }}
+QToolTip {{ background: {panel}; color: {text}; border: 1px solid {line}; padding: 4px; }}
+QTabWidget::pane {{ border: none; }}
+QTabBar::tab {{ background: transparent; color: {dim}; padding: 6px 14px; border-bottom: 2px solid transparent; }}
+QTabBar::tab:selected {{ color: {text}; border-bottom-color: {accent}; }}
+QScrollBar#time {{ height: 11px; background: transparent; }}
+QScrollBar#time::handle {{ background: {line}; border-radius: 5px; min-width: 28px; }}
+QScrollBar#time::add-line, QScrollBar#time::sub-line {{ width: 0; }}
+QSplitter::handle {{ background: transparent; }}
+""".format(res=RES, **c)
+
+
+def wrap(text, fm, width):
+    """libass의 기본 줄바꿈과 같은 방식: 넘치면 나누고 두 줄 길이를 비슷하게 맞춘다."""
+    out = []
+    for para in text.split("\n"):
+        lines = [[]]
+        for w in para.split():
+            if lines[-1] and fm.horizontalAdvance(" ".join(lines[-1] + [w])) > width:
+                lines.append([])
+            lines[-1].append(w)
+
+        def ln(ws):
+            return fm.horizontalAdvance(" ".join(ws))
+        for a, b in zip(lines, lines[1:]):
+            while len(a) > 1 and abs(ln(a[:-1]) - ln(a[-1:] + b)) < abs(ln(a) - ln(b)):
+                b.insert(0, a.pop())
+        out += [" ".join(x) for x in lines]
+    return out
+
+
+def make_font(style, height):
+    f = QFont(style.font)
+    f.setBold(style.bold)
+    f.setHintingPreference(QFont.PreferNoHinting)
+    f.setPixelSize(200)
+    # ASS의 글자 크기는 줄 높이 기준이라 Qt 글자 크기로 환산한다
+    f.setPixelSize(max(1, round(200 * height / QFontMetricsF(f).height())))
+    return f
+
+
+class VideoView(QWidget):
+    """영상 위에 저장될 모습 그대로 자막을 그린다. 자막을 끌면 높이가 바뀐다."""
+    margin_changed = Signal(int)
+    clicked = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(360, 220)
+        self.frame = None
+        self.image = None
+        self.size_px = (1280, 720)
+        self.text = ""
+        self.style_ = core.Style()
+        self.message = ""
+        self.text_rect = QRectF()
+        self.drag = None
+        self.setMouseTracking(True)
+
+    def set_frame(self, frame):
+        self.frame = frame
+        self.update()
+
+    def video_rect(self):
+        w, h = self.size_px
+        s = min(self.width() / w, self.height() / h)
+        return QRectF((self.width() - w * s) / 2, (self.height() - h * s) / 2, w * s, h * s), s
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        p.fillRect(self.rect(), QColor("#000000"))
+        r, s = self.video_rect()
+        if self.frame is not None and self.frame.isValid():
+            self.image = self.frame.toImage()
+            self.frame = None
+        if self.image is not None and not self.image.isNull():
+            p.drawImage(r, self.image)
+        if self.message:
+            p.setPen(QColor("#c8ccd3"))
+            p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self.message)
+        self.draw_text(p, r, s)
+
+    def draw_text(self, p, r, s):
+        self.text_rect = QRectF()
+        if not self.text:
+            return
+        st = self.style_
+        h = core.font_px(self.size_px, st) * s
+        rows = []
+        for raw, k in zip(self.text.split("\n"), core.line_scales(self.text, st)):
+            font = make_font(st, h * k)
+            fm = QFontMetricsF(font)
+            rows += [(t, font, fm, h * k) for t in wrap(raw, fm, r.width() * .86)]
+        total = sum(x[3] for x in rows)
+        top = y = r.bottom() - r.height() * st.margin / 100 - total
+        paths, widest = [], 0
+        for t, font, fm, lh in rows:
+            w = fm.horizontalAdvance(t)
+            widest = max(widest, w)
+            path = QPainterPath()
+            path.addText(QPointF(r.center().x() - w / 2, y + fm.ascent()), font, t)
+            paths.append((path, lh))
+            y += lh
+        self.text_rect = QRectF(r.center().x() - widest / 2, top, widest, total)
+        if st.box:
+            pad = h * .22
+            p.fillRect(self.text_rect.adjusted(-pad, -pad, pad, pad), QColor(0, 0, 0, 153))
+        for path, lh in paths:
+            o = lh * st.outline / 100
+            if o and not st.box:
+                p.save()
+                p.translate(h * .03, h * .03)
+                self.stroke(p, path, QColor(0, 0, 0, 120), o, lh)
+                p.restore()
+            if o:
+                self.stroke(p, path, QColor(st.outline_color), o, lh)
+        for path, _ in paths:
+            p.fillPath(path, QColor(st.color))
+
+    def stroke(self, p, path, color, o, lh):
+        """테두리. 번짐은 점점 좁고 진한 선을 겹쳐 흉내 낸다."""
+        if not self.style_.soft:
+            p.strokePath(path, QPen(color, o * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            return
+        sigma, n, done = lh * core.SOFT, 9, 0.0
+        for i in range(n):
+            d = 1.8 - 3.6 * i / (n - 1)  # 가장자리에서의 거리(표준편차 단위)
+            want = 0.5 * (1 - math.erf(d / math.sqrt(2)))
+            layer = QColor(color)
+            layer.setAlphaF(color.alphaF() * (want - done) / (1 - done))
+            done = want
+            width = 2 * (o + d * sigma)
+            if width > 0:
+                p.strokePath(path, QPen(layer, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+
+    def mousePressEvent(self, e):
+        if self.text_rect.adjusted(-8, -8, 8, 8).contains(e.position()):
+            self.drag = (e.position().y(), self.style_.margin)
+        else:
+            self.clicked.emit()
+
+    def mouseMoveEvent(self, e):
+        over = self.drag or self.text_rect.adjusted(-8, -8, 8, 8).contains(e.position())
+        self.setCursor(Qt.SizeVerCursor if over else Qt.ArrowCursor)
+        if self.drag:
+            r, _ = self.video_rect()
+            m = self.drag[1] + (self.drag[0] - e.position().y()) / r.height() * 100
+            self.margin_changed.emit(max(0, min(90, round(m))))
+
+    def mouseReleaseEvent(self, _):
+        self.drag = None
+
+
+class Timeline(QWidget):
+    """소리 트랙과 자막 트랙. 자막 블록을 끌어 옮기거나 양 끝을 끌어 길이를 바꾼다."""
+    seek = Signal(float)
+    picked = Signal(int, bool)            # 줄 번호, 여러 개 선택 여부
+    opened = Signal(int)
+    drag_started = Signal()
+    dragged = Signal(int, str, float)     # 줄 번호, move/start/end, 새 시각
+    drag_done = Signal()
+    view_changed = Signal()
+
+    HEAD, RULER, AUDIO, SUBS = 52, 24, 64, 58
+    EDGE = 7
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(self.RULER + self.AUDIO + self.SUBS + 8)
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.setMouseTracking(True)
+        self.cues, self.total, self.pos, self.current = [], 1.0, 0.0, -1
+        self.selected = set()
+        self.colors = DARK
+        self.peaks = self.voice = None
+        self.left, self.scale = 0.0, 0.0  # 왼쪽 끝 시각, 1초당 픽셀(0=전체 보기)
+        self.press = None
+        self.active = False
+        self.snap_x = None
+
+    # ---- 좌표
+
+    def span(self):
+        return max(10, self.width() - self.HEAD)
+
+    def fit(self):
+        return self.span() / self.total
+
+    def px(self):
+        return max(self.scale, self.fit())
+
+    def x(self, t):
+        return self.HEAD + (t - self.left) * self.px()
+
+    def t(self, x):
+        return self.left + (x - self.HEAD) / self.px()
+
+    def set_left(self, left):
+        self.left = max(0.0, min(left, self.total - self.span() / self.px()))
+        self.view_changed.emit()
+        self.update()
+
+    def zoom(self, factor, at=None):
+        """at(픽셀) 위치의 시각이 그대로 있도록 확대한다. 기본은 재생 위치."""
+        if at is None:
+            at = self.x(self.pos)
+            if not self.HEAD <= at <= self.width():
+                at = self.HEAD + self.span() / 2
+        t = self.t(at)
+        self.scale = max(self.fit(), min(400.0, self.px() * factor))
+        self.set_left(t - (at - self.HEAD) / self.px())
+
+    def zoom_fit(self):
+        self.scale = 0.0
+        self.set_left(0.0)
+
+    def reveal(self, t, t2=None):
+        """시각 t가 보이도록 움직인다."""
+        wide = self.span() / self.px()
+        if t < self.left or (t2 or t) > self.left + wide:
+            self.set_left(t - wide * 0.15)
+
+    def resizeEvent(self, _):
+        self.set_left(self.left)
+
+    def wheelEvent(self, e):
+        d = e.angleDelta().y() or e.angleDelta().x()
+        if e.modifiers() & Qt.ControlModifier:
+            self.zoom(1.25 ** (d / 120), max(self.HEAD, e.position().x()))
+        else:
+            self.set_left(self.left - d / 120 * 60 / self.px())
+        e.accept()
+
+    # ---- 그리기
+
+    def wave(self, p, data, color, top, height):
+        if data is None or not len(data):
+            return
+        n, mid = self.span(), top + height / 2
+        edges = ((self.left + np.arange(n + 1) / self.px()) / core.HOP).astype(int)
+        last = int(np.searchsorted(edges, len(data)))
+        if last < 2:
+            return
+        edges = edges[:last]
+        v = np.minimum(np.maximum.reduceat(data, edges), 1.0) * (height / 2 - 2)
+        p.setPen(QPen(QColor(color), 1))
+        p.drawLines([QLineF(self.HEAD + i, mid - h, self.HEAD + i, mid + h)
+                     for i, h in enumerate(v[:last - 1].tolist()) if h >= .3])
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        c, w = self.colors, self.width()
+        a0, s0 = self.RULER, self.RULER + self.AUDIO + 4
+        p.fillRect(self.rect(), QColor(c["panel"]))
+        p.fillRect(self.HEAD, a0, w, self.AUDIO, QColor(c["field"]))
+        p.fillRect(self.HEAD, s0, w, self.SUBS, QColor(c["field"]))
+        p.setPen(QColor(c["dim"]))
+        p.drawText(QRectF(0, a0, self.HEAD - 8, self.AUDIO), Qt.AlignVCenter | Qt.AlignLeft, "소리")
+        p.drawText(QRectF(0, s0, self.HEAD - 8, self.SUBS), Qt.AlignVCenter | Qt.AlignLeft, "자막")
+        p.setClipRect(self.HEAD, 0, w, self.height())
+        # 눈금
+        step = next((s for s in (.1, .2, .5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800)
+                     if s * self.px() >= 74), 3600)
+        k = int(self.left / step)
+        while (x := self.x(k * step)) < w:
+            t = k * step
+            p.setPen(QColor(c["line"]))
+            p.drawLine(QPointF(x, 16), QPointF(x, s0 + self.SUBS))
+            p.setPen(QColor(c["dim"]))
+            text = f"{int(t + 1e-6) // 60:02}:{int(t + 1e-6) % 60:02}" + (f".{round(t * 10) % 10}" if step < 1 else "")
+            p.drawText(QPointF(x + 4, 13), text)
+            k += 1
+        # 원래 소리는 흐리게, 분리한 목소리는 진하게
+        self.wave(p, self.peaks, c["wave"], a0, self.AUDIO)
+        self.wave(p, self.voice, c["accent"], a0, self.AUDIO)
+        # 자막 블록
+        p.setRenderHint(QPainter.Antialiasing)
+        fm = p.fontMetrics()
+        for i, q in enumerate(self.cues):
+            x1, x2 = self.x(q.start), self.x(q.end)
+            if x2 < self.HEAD or x1 > w:
+                continue
+            sel = i in self.selected
+            r = QRectF(x1 + .5, s0 + 3, max(2.0, x2 - x1 - 1), self.SUBS - 6)
+            p.setPen(QPen(QColor(c["text"] if sel else c["review_text"] if q.review else c["accent"]),
+                          2 if sel else 1))
+            p.setBrush(QColor(c["review"] if q.review else c["select"]))
+            p.drawRoundedRect(r, 4, 4)
+            if r.width() > 18:
+                p.setPen(QColor(c["review_text"] if q.review else c["text"]))
+                lines = q.text.split("\n")[:3]
+                h = min(16, (r.height() - 4) / len(lines))
+                left = max(r.left(), self.HEAD) + 6  # 블록이 왼쪽으로 잘려도 글자는 보이게
+                y = r.center().y() - h * len(lines) / 2
+                for n, line in enumerate(lines):
+                    p.drawText(QRectF(left, y + n * h, r.right() - left - 4, h), Qt.AlignVCenter | Qt.AlignLeft,
+                               fm.elidedText(line, Qt.ElideRight, max(0, int(r.right() - left - 4))))
+        p.setRenderHint(QPainter.Antialiasing, False)
+        if self.snap_x is not None:
+            p.setPen(QPen(QColor(c["review_text"]), 1, Qt.DashLine))
+            p.drawLine(QPointF(self.snap_x, a0), QPointF(self.snap_x, self.height()))
+        x = self.x(self.pos)
+        p.fillRect(QRectF(x - 1, 0, 2, self.height()), QColor(c["play"]))
+        p.setBrush(QColor(c["play"]))
+        p.setPen(Qt.NoPen)
+        p.drawPolygon(QPolygonF([QPointF(x - 6, 0), QPointF(x + 6, 0), QPointF(x, 9)]))
+
+    # ---- 마우스
+
+    def hit(self, pos):
+        """(줄 번호, move/start/end). 빈 곳이면 (-1, "")."""
+        if pos.y() < self.RULER + self.AUDIO + 4 or pos.x() < self.HEAD:
+            return -1, ""
+        x = pos.x()
+        for i, q in enumerate(self.cues):
+            x1, x2 = self.x(q.start), self.x(q.end)
+            if x1 <= x <= x2:
+                edge = min(self.EDGE, (x2 - x1) / 4)
+                return i, "start" if x - x1 < edge else "end" if x2 - x < edge else "move"
+        return -1, ""
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton or not self.isEnabled():
+            return
+        i, part = self.hit(e.position())
+        if i < 0:
+            self.press = ("seek",)
+            self.seek.emit(max(0.0, min(self.total, self.t(e.position().x()))))
+            return
+        self.picked.emit(i, bool(e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)))
+        q = self.cues[i]
+        self.press = (part, i, e.position().x(), q.start, q.end)
+
+    def mouseMoveEvent(self, e):
+        x = e.position().x()
+        if not self.press:
+            part = self.hit(e.position())[1]
+            self.setCursor({"move": Qt.OpenHandCursor, "": Qt.ArrowCursor}.get(part, Qt.SizeHorCursor))
+            return
+        if self.press[0] == "seek":
+            self.seek.emit(max(0.0, min(self.total, self.t(x))))
+            return
+        part, i, x0, start, end = self.press
+        if not self.active:
+            if abs(x - x0) < 4:  # 그냥 누른 것은 이동으로 치지 않는다
+                return
+            self.active = True
+            self.drag_started.emit()
+        t = (end if part == "end" else start) + (x - x0) / self.px()
+        self.snap_x = None
+        if not e.modifiers() & Qt.AltModifier:
+            marks = [self.pos] + [m for k, q in enumerate(self.cues) if k != i and abs(k - i) < 3
+                                  for m in (q.start, q.end)]
+            near = min(marks, key=lambda m: abs(m - t))
+            if abs(near - t) * self.px() < 7:
+                t, self.snap_x = near, self.x(near)
+        self.dragged.emit(i, part, max(0.0, t))
+
+    def mouseReleaseEvent(self, _):
+        moved, self.press, self.active, self.snap_x = self.active, None, False, None
+        if moved:
+            self.drag_done.emit()
+        self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        i, _ = self.hit(e.position())
+        if i >= 0:
+            self.opened.emit(i)
+
+
+class TimeEdit(QLineEdit):
+    """01:23.45 형식의 시간 입력. Enter로 적용, 위아래 키와 휠로 0.01초씩 조절."""
+    committed = Signal(float)
+
+    def __init__(self, tip):
+        super().__init__()
+        self.setFixedWidth(88)
+        self.setToolTip(tip + "\nEnter: 적용, ↑↓: 0.01초, PageUp/PageDown: 0.1초")
+        self.value = 0.0
+        self.editingFinished.connect(self.commit)
+
+    def show_value(self, v):
+        self.value = v
+        if not (self.hasFocus() and self.isModified()):
+            self.setText(fmt(v))
+
+    def commit(self):
+        if not self.isModified():
+            return
+        self.setModified(False)
+        try:
+            v = parse(self.text())
+        except ValueError:
+            self.setText(fmt(self.value))
+            return
+        self.committed.emit(v)
+
+    def step(self, d):
+        try:
+            v = parse(self.text())
+        except ValueError:
+            v = self.value
+        self.setModified(False)
+        self.committed.emit(max(0.0, v + d))
+
+    def keyPressEvent(self, e):
+        d = {Qt.Key_Up: .01, Qt.Key_Down: -.01, Qt.Key_PageUp: .1, Qt.Key_PageDown: -.1}.get(e.key())
+        if d:
+            self.step(d)
+        else:
+            super().keyPressEvent(e)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            self.step(.01 if e.angleDelta().y() > 0 else -.01)
+            e.accept()
+
+
+def fmt(t):
+    cs = round(t * 100)
+    return f"{cs // 6000:02}:{cs // 100 % 60:02}.{cs % 100:02}"
+
+
+def parse(s):
+    m, _, sec = s.strip().rpartition(":")
+    value = float(sec) + 60 * int(m or 0)
+    if not 0 <= value < 360000:
+        raise ValueError
+    return value
+
+
+def default_font():
+    return {"win32": "Malgun Gothic", "darwin": "Apple SD Gothic Neo"}.get(sys.platform, "Noto Sans CJK KR")
