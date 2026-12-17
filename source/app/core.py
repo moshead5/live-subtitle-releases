@@ -567,7 +567,7 @@ def restore_order(cues, groups):
     cues[:] = keep
 
 
-def make_cues(words, groups, vocals, everything=True, model=None, lang=None):
+def make_cues(words, groups, vocals, everything=True, model=None, lang=None, top=None):
     """인식 결과와 가사로 자막을 만든다. everything이면 가사의 모든 줄이 한 번 이상 들어간다.
 
     words는 단어 목록 하나, 또는 여러 모델이 각각 들은 단어 목록들이다.
@@ -587,8 +587,8 @@ def make_cues(words, groups, vocals, everything=True, model=None, lang=None):
     if everything:
         fill_missing(cues, groups, vocals, model, lang)
     cues.sort(key=lambda c: c.start)
-    fit_starts(cues, vocals, [sizes[c.line] for c in cues])
-    return fit_ends(cues, vocals)
+    fit_starts(cues, vocals, [sizes[c.line] for c in cues], top)
+    return fit_ends(cues, vocals, top)
 
 
 def join_halves(cues, sizes):
@@ -630,10 +630,14 @@ def merge_views(views):
     return base
 
 
-def voice_curve(env):
-    """(목소리 크기 dB, 큰 소리 기준 dB). 아주 조용한 곳은 한 값으로 눌러 둔다."""
+def voice_curve(env, top=None):
+    """(목소리 크기 dB, 큰 소리 기준 dB). 아주 조용한 곳은 한 값으로 눌러 둔다.
+
+    짧은 구간만 볼 때는 노래 전체에서 잰 기준(top)을 넘겨야 같은 곳을 조용하다고 본다.
+    """
     db = 20 * np.log10(env + 1e-6)
-    top = float(np.percentile(db, 90))
+    if top is None:
+        top = float(np.percentile(db, 90))
     return np.maximum(db, top - 36), top
 
 
@@ -662,13 +666,13 @@ def voice_onsets(db, top):
     return out
 
 
-def fit_starts(cues, vocals, sizes):
+def fit_starts(cues, vocals, sizes, top=None):
     """모든 줄의 시작을 목소리가 시작하는 지점에 한꺼번에 맞춘다.
 
     음성 인식이 알려 주는 시간은 1초 넘게 틀리기도 한다. 그래서 (1) 인식된 시간과 가깝고 (2) 목소리가
     뚜렷이 시작하며 (3) 줄 길이가 글자 수와 어울리는 조합을 노래 전체에서 찾는다.
     """
-    db, top = voice_curve(loudness(vocals))
+    db, top = voice_curve(loudness(vocals), top)
     onsets = voice_onsets(db, top)
     if not cues or not onsets:
         return cues
@@ -720,9 +724,9 @@ def fit_starts(cues, vocals, sizes):
 FIT_ONSET, FIT_LENGTH = 2.0, 1.5
 
 
-def fit_ends(cues, vocals):
+def fit_ends(cues, vocals, top=None):
     """목소리가 끝날 때까지 자막을 둔다. 다음 줄이 곧 시작하면 거기까지 이어 붙인다."""
-    db, top = voice_curve(loudness(vocals))
+    db, top = voice_curve(loudness(vocals), top)
     quiet = np.convolve(db, np.ones(5) / 5, "same") < top - 19
     for c, n in zip(cues, cues[1:] + [None]):
         limit = n.start if n else len(db) * HOP
@@ -737,13 +741,13 @@ def fit_ends(cues, vocals):
     return cues
 
 
-def realign(words, clip, groups, model=None, lang=None):
+def realign(words, clip, groups, model=None, lang=None, top=None):
     """이 구간에서 groups가 차례로 한 번씩 불린다고 보고 다시 맞춘다. 줄마다 자막 하나를 돌려준다."""
-    cues = make_cues(words, groups, clip, True, model, lang)
+    cues = make_cues(words, groups, clip, True, model, lang, top)
     if not cues:
         cues = fill_missing([], groups, clip, model, lang)
-        fit_starts(cues, clip, [max(1, len(units(g[0]))) for g in groups])
-        fit_ends(cues, clip)
+        fit_starts(cues, clip, [max(1, len(units(g[0]))) for g in groups], top)
+        fit_ends(cues, clip, top)
     best = {}
     for c in cues:
         if c.line not in best or getattr(c, "hits", 0) > getattr(best[c.line], "hits", 0):

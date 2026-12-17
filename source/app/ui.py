@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import QLineEdit, QWidget
+from PySide6.QtWidgets import QLineEdit, QTableWidget, QWidget
 
 import core
 
@@ -55,6 +55,9 @@ QScrollBar:vertical {{ background: transparent; width: 11px; }}
 QScrollBar::handle:vertical {{ background: {line}; border-radius: 5px; min-height: 28px; }}
 QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; height: 0; }}
 QScrollBar:horizontal {{ height: 0; }}
+QSlider::groove:horizontal {{ height: 4px; background: {line}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ width: 12px; margin: -4px 0; border-radius: 6px; background: {text}; }}
 QCheckBox::indicator {{ width: 15px; height: 15px; border: 1px solid {dim}; border-radius: 4px; background: {field}; }}
 QCheckBox::indicator:checked {{ image: url("{res}/check.png"); background: {accent}; border-color: {accent}; }}
 QToolTip {{ background: {panel}; color: {text}; border: 1px solid {line}; padding: 4px; }}
@@ -414,7 +417,7 @@ class Timeline(QWidget):
                           2 if sel else 1))
             p.setBrush(QColor(c["review"] if q.review else c["select"]))
             p.drawRoundedRect(r, 4, 4)
-            if r.width() > 18:
+            if r.width() > 36:
                 p.setPen(QColor(c["review_text"] if q.review else c["text"]))
                 lines = q.text.split("\n")[:3]
                 h = min(16, (r.height() - 4) / len(lines))
@@ -506,6 +509,13 @@ class Timeline(QWidget):
         i, _ = self.hit(e.position())
         if i >= 0:
             self.opened.emit(i)
+
+
+class CueTable(QTableWidget):
+    """한글 입력 상태에서도 T, Y 같은 단축키가 글자로 먹히지 않게 하는 표. 칸을 고칠 때는 평소처럼 입력된다."""
+
+    def inputMethodQuery(self, query):
+        return False if query == Qt.ImEnabled else super().inputMethodQuery(query)
 
 
 class TimeEdit(QLineEdit):

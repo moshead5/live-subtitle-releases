@@ -21,12 +21,12 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox,
                                QColorDialog, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox,
                                QScrollBar, QSplitter, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
@@ -112,7 +112,7 @@ class Window(QMainWindow):
         self.prefix = self.gpu_note = ""
         self.vocals = None                  # 이번에 뽑아 둔 목소리(16kHz). 다시 맞추기에 쓴다
         self.whisper = {}                   # {(모델 이름, 장치): 모델}
-        self.designs, self.fast = {}, True
+        self.designs, self.fast, self.volume = {}, True, 100
         self.project = self.last_saved = self.recent_video = None
         self.has_saved_cues = False
         self.style_ = core.Style(font=ui.default_font())
@@ -135,6 +135,7 @@ class Window(QMainWindow):
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
+        self.set_volume(self.volume)
         self.sink = QVideoSink(self)
         self.player.setVideoSink(self.sink)
         self.sink.videoFrameChanged.connect(self.view.set_frame)
@@ -343,8 +344,15 @@ class Window(QMainWindow):
         self.c_rate.setToolTip("느리게 틀고 싱크를 찍으면 더 정확합니다.")
         self.c_rate.currentIndexChanged.connect(lambda _: self.player.setPlaybackRate(self.c_rate.currentData()))
         row.addWidget(self.b_play)
-        row.addWidget(self.button("줄 1초 전부터", self.replay, "R"))
+        row.addWidget(self.button("1초 전부터", self.replay, "선택한 줄의 1초 전부터 재생합니다. (R)"))
         row.addWidget(self.l_time, 1)
+        row.addWidget(label("소리", "dim"))
+        self.s_volume = QSlider(Qt.Horizontal, minimum=0, maximum=100, value=self.volume)
+        self.s_volume.setFixedWidth(64)
+        self.s_volume.setFocusPolicy(Qt.NoFocus)
+        self.s_volume.setToolTip("미리보기 소리 크기. 저장하는 영상에는 영향이 없습니다.")
+        self.s_volume.valueChanged.connect(self.set_volume)
+        row.addWidget(self.s_volume)
         row.addWidget(self.c_rate)
         left.addLayout(row)
 
@@ -359,7 +367,7 @@ class Window(QMainWindow):
         head.addWidget(self.b_ok)
         right.addLayout(head)
 
-        self.table = QTableWidget(0, 4)
+        self.table = ui.CueTable(0, 4)
         self.table.setHorizontalHeaderLabels(["시작", "끝", "자막", "확인"])
         h = self.table.horizontalHeader()
         h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -656,6 +664,7 @@ class Window(QMainWindow):
                 return {k: type(v)(x.get(k, v)) for k, v in base.items()}
             self.style_ = core.Style(**clean(d["style"]))
             self.fast = bool(d.get("fast", True))
+            self.volume = max(0, min(100, int(d.get("volume", 100))))
             self.designs = {str(n): clean(x) for n, x in d.get("designs", {}).items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
@@ -663,7 +672,7 @@ class Window(QMainWindow):
     def save_settings(self):
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(json.dumps({"dark": self.dark, "style": asdict(self.style_), "fast": self.fast,
+            SETTINGS.write_text(json.dumps({"dark": self.dark, "style": asdict(self.style_), "fast": self.fast, "volume": self.volume,
                                             "designs": self.designs},
                                            ensure_ascii=False), encoding="utf-8")
         except OSError:
@@ -725,7 +734,7 @@ class Window(QMainWindow):
         self.b_make.setEnabled(idle and bool(self.video) and bool(self.t_lyrics.toPlainText().strip()))
         page = self.pages.currentIndex()
         self.b_page.setEnabled(page == 2 or bool(self.video) and (has or page == 1))
-        self.b_page.setText("가사 입력으로" if page else "편집으로")
+        self.b_page.setText("가사 입력으로" if page == 1 or page == 2 and not has else "편집으로")
         self.b_batch.setEnabled(page != 2)
         r = self.t_jobs.currentRow()
         picked = 0 <= r < len(self.jobs)
@@ -908,7 +917,8 @@ class Window(QMainWindow):
 
     def toggle_page(self):
         self.player.pause()
-        self.pages.setCurrentIndex(0 if self.pages.currentIndex() else 1)
+        page = self.pages.currentIndex()
+        self.pages.setCurrentIndex(1 if page == 0 or page == 2 and self.cues else 0)
         self.update_buttons()
 
     def show_batch(self):
@@ -1077,7 +1087,8 @@ class Window(QMainWindow):
                 clip = self.get_vocals(video, use_gpu, a, b)
             self.report("선택한 줄을 다시 듣는 중")
             words, lang_used, _, whisper = self.listen(clip, lang, [g[0] for g in groups], model, use_gpu)
-            got = core.realign(words, clip, groups, whisper, lang_used)
+            top = core.voice_curve(core.loudness(ready))[1] if ready is not None else None
+            got = core.realign(words, clip, groups, whisper, lang_used, top)
             return got[skip:skip + len(rows)]
 
         def done(new):
@@ -1330,6 +1341,13 @@ class Window(QMainWindow):
     def playing(self):
         return self.player.playbackState() == QMediaPlayer.PlayingState
 
+    def set_volume(self, v):
+        """슬라이더 값을 귀에 자연스러운 크기로 바꾼다."""
+        self.audio.setVolume((v / 100) ** 2)
+        if v != self.volume:
+            self.volume = v
+            self.save_settings()
+
     def toggle_play(self):
         if self.busy or not self.video:
             return
@@ -1349,6 +1367,7 @@ class Window(QMainWindow):
     def on_duration(self, ms):
         self.line.total = max(0.1, ms / 1000)
         self.line.set_left(self.line.left)
+        self.l_time.setText(f"{fmt(self.now())} / {fmt(self.line.total)[:-3]}")
 
     def player_error(self):
         self.view.message = "이 영상은 미리보기를 재생할 수 없습니다.\n자막 만들기와 저장은 그대로 할 수 있습니다."
@@ -1372,7 +1391,7 @@ class Window(QMainWindow):
             self.paint_row(cur)
         if t != self.line.pos:
             self.line.pos = t
-            self.l_time.setText(f"{fmt(t)} / {fmt(self.line.total)}")
+            self.l_time.setText(f"{fmt(t)} / {fmt(self.line.total)[:-3]}")
             if self.playing() and not self.line.press:
                 self.line.follow_play()
         self.line.update()
@@ -1699,13 +1718,22 @@ class Window(QMainWindow):
 
         def done(used):
             self.set_status(f"저장했습니다: {path}  [저장: {used}]", 100)
-            QMessageBox.information(self, "완료", f"자막 영상을 저장했습니다.\n{path}")
+            box = QMessageBox(QMessageBox.Information, "완료", f"자막 영상을 저장했습니다.\n{Path(path)}", parent=self)
+            show = box.addButton("폴더 열기", QMessageBox.ActionRole)
+            box.setDefaultButton(box.addButton("확인", QMessageBox.AcceptRole))
+            box.exec()
+            if box.clickedButton() is show:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
         self.start(lambda: core.burn(video, cues, path, style, lambda p: self.report(
             f"영상에 자막을 입히는 중 {p:.0%}", p * 100), fast), done)
 
     # ------------------------------------------------ 키보드, 창
 
     def eventFilter(self, obj, e):
+        if (e.type() == QEvent.KeyPress and e.key() == Qt.Key_Escape and self.pages.currentIndex() == 1
+                and QApplication.focusWidget() is self.t_cue):
+            self.table.setFocus()  # 내용 칸에서 Esc를 누르면 단축키를 다시 쓸 수 있게 목록으로 돌아간다
+            return True
         if (e.type() != QEvent.KeyPress or self.pages.currentIndex() != 1 or not self.isActiveWindow()
                 or isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))):
             return False
