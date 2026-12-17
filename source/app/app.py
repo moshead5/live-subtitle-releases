@@ -24,7 +24,7 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox,
                                QColorDialog, QComboBox, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+                               QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
                                QScrollBar, QSplitter, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
@@ -79,6 +79,7 @@ class Window(QMainWindow):
     finished = Signal(object, object, object)
     update_found = Signal(object, object, bool)
     peaks_ready = Signal(object, object)
+    job_state = Signal(int, str, bool)
 
     def __init__(self):
         super().__init__()
@@ -89,6 +90,10 @@ class Window(QMainWindow):
         self.video = None
         self.cues, self.undo_stack = [], []
         self.busy = self.cancel = self.filling = False
+        self.prefix = self.gpu_note = ""
+        self.vocals = None                  # 이번에 뽑아 둔 목소리(16kHz). 다시 맞추기에 쓴다
+        self.whisper = (None, None, None)   # (모델 이름, 장치, 모델)
+        self.designs, self.fast = {}, True
         self.project = self.last_saved = self.recent_video = None
         self.style_ = core.Style(font=ui.default_font())
         self.dark = True
@@ -97,6 +102,7 @@ class Window(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.addWidget(self.build_setup())
         self.pages.addWidget(self.build_editor())
+        self.pages.addWidget(self.build_batch())
         root = QWidget()
         lay = QVBoxLayout(root)
         lay.setContentsMargins(14, 12, 14, 12)
@@ -130,6 +136,7 @@ class Window(QMainWindow):
         self.status.connect(self.set_status)
         self.finished.connect(self.on_finished)
         self.update_found.connect(self.on_update)
+        self.job_state.connect(self.on_job_state)
         self.peaks_ready.connect(self.on_peaks)
         QApplication.instance().installEventFilter(self)
         self.apply_theme()
@@ -155,6 +162,8 @@ class Window(QMainWindow):
         self.b_page = self.button("가사 입력으로", self.toggle_page)
         self.b_version = self.button(f"v{VERSION}", lambda: self.check_update(True), "누르면 업데이트를 확인합니다.")
         row.addWidget(self.b_version)
+        self.b_batch = self.button("여러 곡 작업", self.show_batch)
+        row.addWidget(self.b_batch)
         self.b_theme = self.button("", self.toggle_theme)
         row.addWidget(self.b_page)
         row.addWidget(self.b_theme)
@@ -361,7 +370,9 @@ class Window(QMainWindow):
         self.b_tap_end = self.button("지금 끝 (Y)", self.tap_end, "선택한 줄을 지금 끝냅니다.")
         self.b_back = self.button("-0.1초", lambda: self.nudge(-0.1), "Ctrl+←")
         self.b_fwd = self.button("+0.1초", lambda: self.nudge(0.1), "Ctrl+→")
-        for b in (self.b_tap, self.b_tap_end, self.b_back, self.b_fwd):
+        self.b_redo = self.button("다시 맞추기", self.redo,
+                                  "선택한 줄만 노래를 다시 듣고 시간을 맞춥니다. 글자와 다른 줄은 그대로입니다.")
+        for b in (self.b_tap, self.b_tap_end, self.b_back, self.b_fwd, self.b_redo):
             tap.addWidget(b)
         tap.addStretch(1)
         right.addLayout(tap)
@@ -505,8 +516,60 @@ class Window(QMainWindow):
         g.addWidget(label("번역 대비 크기", "dim"), 4, 4, 1, 2)
         g.setColumnStretch(1, 1)
         g.setColumnStretch(3, 1)
-        g.setRowStretch(5, 1)
+        self.c_design = QComboBox()
+        self.c_design.setPlaceholderText("저장한 디자인 없음")
+        self.c_design.setToolTip("고르면 저장해 둔 글꼴, 색, 크기, 높이가 한꺼번에 적용됩니다.")
+        self.c_design.activated.connect(lambda _: self.use_design())
+        self.b_design_del = self.button("지우기", self.delete_design)
+        g.addWidget(label("내 디자인"), 5, 0)
+        g.addWidget(self.c_design, 5, 1, 1, 3)
+        g.addWidget(self.button("지금 것 저장", self.save_design), 5, 4)
+        g.addWidget(self.b_design_del, 5, 5)
+        self.k_fast = QCheckBox("영상 저장할 때 그래픽카드 쓰기 (빠름)")
+        self.k_fast.setToolTip("NVIDIA, 인텔, AMD 중 되는 것을 찾아 씁니다. 안 되면 CPU로 저장합니다.\n"
+                               "끄면 느리지만 같은 화질에서 파일이 더 작습니다.")
+        self.k_fast.setChecked(self.fast)
+        self.k_fast.toggled.connect(self.set_fast)
+        g.addWidget(self.k_fast, 6, 0, 1, 6)
+        g.setRowStretch(7, 1)
+        self.list_designs()
         return box
+
+    def set_fast(self, on):
+        self.fast = on
+        self.save_settings()
+
+    def list_designs(self, current=None):
+        self.c_design.clear()
+        self.c_design.addItems(sorted(self.designs))
+        self.c_design.setCurrentIndex(self.c_design.findText(current) if current else -1)
+        self.b_design_del.setEnabled(self.c_design.currentIndex() >= 0)
+
+    def use_design(self):
+        name = self.c_design.currentText()
+        if name in self.designs:
+            self.set_style(**self.designs[name])
+        self.b_design_del.setEnabled(name in self.designs)
+
+    def save_design(self):
+        name, ok = QInputDialog.getText(self, "디자인 저장", "이름 (예: 채널 이름)", text=self.c_design.currentText())
+        name = name.strip()[:40]
+        if not ok or not name:
+            return
+        if name in self.designs and QMessageBox.question(
+                self, "디자인 저장", f"'{name}'이(가) 이미 있습니다. 바꿀까요?") != QMessageBox.Yes:
+            return
+        self.designs[name] = asdict(self.style_)
+        self.list_designs(name)
+        self.save_settings()
+
+    def delete_design(self):
+        name = self.c_design.currentText()
+        if name in self.designs and QMessageBox.question(
+                self, "디자인 지우기", f"'{name}'을(를) 지울까요?") == QMessageBox.Yes:
+            del self.designs[name]
+            self.list_designs()
+            self.save_settings()
 
     def spin(self, lo, hi, step, key):
         s = QSpinBox(minimum=lo, maximum=hi, singleStep=step, suffix="%")
@@ -565,14 +628,20 @@ class Window(QMainWindow):
             d = json.loads(SETTINGS.read_text(encoding="utf-8"))
             self.dark = bool(d["dark"])
             base = asdict(self.style_)
-            self.style_ = core.Style(**{k: type(v)(d["style"].get(k, v)) for k, v in base.items()})
+
+            def clean(x):
+                return {k: type(v)(x.get(k, v)) for k, v in base.items()}
+            self.style_ = core.Style(**clean(d["style"]))
+            self.fast = bool(d.get("fast", True))
+            self.designs = {str(n): clean(x) for n, x in d.get("designs", {}).items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
 
     def save_settings(self):
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(json.dumps({"dark": self.dark, "style": asdict(self.style_)},
+            SETTINGS.write_text(json.dumps({"dark": self.dark, "style": asdict(self.style_), "fast": self.fast,
+                                            "designs": self.designs},
                                            ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
@@ -601,7 +670,7 @@ class Window(QMainWindow):
         """작업 스레드에서 호출. 취소 요청이 있으면 여기서 멈춘다."""
         if self.cancel:
             raise Cancelled
-        self.status.emit(text, percent)
+        self.status.emit(self.prefix + text, percent)
 
     def request_cancel(self):
         self.cancel = True
@@ -609,7 +678,7 @@ class Window(QMainWindow):
         self.set_status("취소하는 중입니다. 지금 단계가 끝나면 멈춥니다.", None)
 
     def on_finished(self, done, result, error):
-        self.busy = False
+        self.busy, self.prefix = False, ""
         self.update_buttons()
         if error is None:
             done(result)
@@ -630,13 +699,23 @@ class Window(QMainWindow):
         self.b_open.setEnabled(idle)
         self.b_srt_in.setEnabled(idle and bool(self.video))
         self.b_make.setEnabled(idle and bool(self.video) and bool(self.t_lyrics.toPlainText().strip()))
-        self.b_page.setEnabled(bool(self.video) and (has or self.pages.currentIndex() == 1))
-        self.b_page.setText("가사 입력으로" if self.pages.currentIndex() else "편집으로")
+        page = self.pages.currentIndex()
+        self.b_page.setEnabled(page == 2 or bool(self.video) and (has or page == 1))
+        self.b_page.setText("가사 입력으로" if page else "편집으로")
+        self.b_batch.setEnabled(page != 2)
+        r = self.t_jobs.currentRow()
+        picked = 0 <= r < len(self.jobs)
+        self.b_job_add.setEnabled(idle)
+        self.b_job_del.setEnabled(idle and picked)
+        self.b_job_open.setEnabled(idle and picked and self.jobs[r]["done"])
+        self.t_job.setEnabled(idle and picked)
+        self.k_job_burn.setEnabled(idle)
+        self.b_job_run.setEnabled(idle and any(j["lyrics"].strip() and not j["done"] for j in self.jobs))
         self.b_cancel.setVisible(self.busy)
         self.b_cancel.setEnabled(not self.cancel)
         for b in (self.b_srt, self.b_burn):
             b.setEnabled(idle and has)
-        for b in (self.b_tap, self.b_tap_end, self.b_back, self.b_fwd, self.b_del):
+        for b in (self.b_tap, self.b_tap_end, self.b_back, self.b_fwd, self.b_del, self.b_redo):
             b.setEnabled(idle and row >= 0)
         self.b_ok.setEnabled(idle and any(self.cues[r].review for r in self.rows()))
         self.b_review.setEnabled(idle and any(c.review for c in self.cues))
@@ -661,18 +740,21 @@ class Window(QMainWindow):
         lyrics = self.t_lyrics.toPlainText()
         if (cues, lyrics) == self.last_saved:
             return
-        voice = self.line.voice
-        if voice is not None:
-            voice = base64.b64encode((np.clip(voice, 0, 1) * 255).astype(np.uint8).tobytes()).decode()
         try:
-            core.save_project(self.project, {
-                "version": VERSION, "time": time.time(), "video": str(self.video), "cues": cues,
-                "lyrics": lyrics, "pos": self.now(), "voice": voice or ""})
+            core.save_project(self.project, self.project_data(self.video, self.cues, lyrics, self.now(),
+                                                              self.line.voice))
         except OSError as e:
             self.l_saved.setText(f"자동 저장 실패: {e.strerror or e}")
             return
         self.last_saved = (cues, lyrics)
         self.l_saved.setText(time.strftime("자동 저장됨 %H:%M:%S"))
+
+    def project_data(self, video, cues, lyrics, pos, voice):
+        if voice is not None:
+            voice = base64.b64encode((np.clip(voice, 0, 1) * 255).astype(np.uint8).tobytes()).decode()
+        return {"version": VERSION, "time": time.time(), "video": str(video), "lyrics": lyrics, "pos": pos,
+                "cues": [[round(float(c.start), 3), round(float(c.end), 3), c.text, c.review] for c in cues],
+                "voice": voice or ""}
 
     def recent(self):
         """영상 파일이 아직 있는 가장 최근 작업. 오래된 것은 정리한다."""
@@ -727,7 +809,7 @@ class Window(QMainWindow):
         was_tall = self.view.size_px[0] < self.view.size_px[1]
         tall = size[0] < size[1]
         self.video = Path(path)
-        self.project, self.last_saved = project, None
+        self.project, self.last_saved, self.vocals = project, None, None
         self.l_saved.setText("")
         self.b_recent.hide()
         self.view.size_px, self.view.image, self.view.message = size, None, ""
@@ -786,8 +868,13 @@ class Window(QMainWindow):
 
     def toggle_page(self):
         self.player.pause()
-        self.pages.setCurrentIndex(1 - self.pages.currentIndex())
+        self.pages.setCurrentIndex(0 if self.pages.currentIndex() else 1)
         self.update_buttons()
+
+    def show_batch(self):
+        self.player.pause()
+        self.pages.setCurrentIndex(2)
+        self.refresh_jobs()
 
     def load_srt(self):
         path, _ = QFileDialog.getOpenFileName(self, "SRT 불러오기", str(self.video.parent), "SRT 자막 (*.srt)")
@@ -810,41 +897,14 @@ class Window(QMainWindow):
         if not lines:
             QMessageBox.warning(self, "가사 필요", "가사를 먼저 붙여 넣으세요.")
             return
-        video, lang = self.video, LANGS[self.c_lang.currentText()]
-        model = MODELS[self.c_model.currentText()]
-        right = core.lyric_language([g[0] for g in lines], lang)
-        if right != lang:
-            lang = right
-            self.c_lang.setCurrentText(next(k for k, v in LANGS.items() if v == lang))
-        everything = self.k_all.isChecked()
-        use_gpu, note = DEVICES[self.c_device.currentText()], ""
-        if use_gpu and not gpu.available():
-            use_gpu, note = False, " (NVIDIA GPU를 찾지 못함)"
-        if use_gpu and not gpu.installed():
-            use_gpu = QMessageBox.question(
-                self, "GPU 가속 설치", "GPU를 쓰려면 NVIDIA 가속 파일 약 1.3GB를 한 번 내려받아야 합니다.\n"
-                "(C 드라이브 여유 공간 5GB 필요)\n\n지금 받을까요? '아니요'를 누르면 이번에는 CPU로 합니다."
-            ) == QMessageBox.Yes
-
-        def work():
-            if use_gpu and not gpu.installed():
-                gpu.install(lambda p: self.report(f"GPU 가속 파일 내려받는 중 {p:.0%}", p * 100))
-            self.report("소리 추출 중")
-            audio = core.load_audio(video)
-            self.report("보컬 분리 준비 중 (처음 한 번은 AI 모델을 내려받습니다)")
-            vocals = core.separate_vocals(
-                audio, lambda p: self.report(f"보컬 분리 중 {p:.0%}", p * 50))
-            vocals = core.to_16k(vocals)
-            self.report("음성 인식 준비 중 (처음 한 번은 최대 3GB를 내려받아 오래 걸립니다)")
-            (words, lang_used), used, whisper = self.recognize(vocals, lang, model, use_gpu, [g[0] for g in lines])
-            self.report("가사와 맞추는 중", 99)
-            cues = core.make_cues(words, lines, vocals, everything, whisper, lang_used)
-            if not cues:
-                raise core.AppError("노래에서 이 가사를 찾지 못했습니다.\n가사와 언어 설정이 맞는지 확인하세요.")
-            return cues, used, core.peaks(vocals, 16000)
+        lang = core.lyric_language([g[0] for g in lines], LANGS[self.c_lang.currentText()])
+        self.c_lang.setCurrentText(next(k for k, v in LANGS.items() if v == lang))
+        job = (self.video, lines, lang, *self.options())
+        note = self.gpu_note
 
         def done(result):
-            cues, used, self.line.voice = result
+            cues, used, self.vocals = result
+            self.line.voice = core.peaks(self.vocals, 16000)
             self.set_cues(cues, undoable=True)
             if not self.line.scale:
                 self.line.scale = self.line.span() / min(30.0, self.line.total)  # 30초씩 보이게
@@ -855,28 +915,304 @@ class Window(QMainWindow):
             n = sum(bool(c.review) for c in cues)
             self.set_status(f"자막 {len(cues)}줄 완성. " + (f"노란 줄 {n}개를 확인하세요." if n else "")
                             + f"  [인식: {used}{note}]", 100)
-        self.start(work, done)
+        self.start(lambda: self.produce(*job), done)
 
-    def recognize(self, vocals, lang, model, use_gpu, lines):
-        """GPU로 시도하고, 안 되면 CPU로 처음부터 다시 한다."""
-        def progress(where):
-            return lambda p: self.report(f"노래 듣고 가사 맞추는 중 ({where}) {p:.0%}", 50 + p * 50)
+    def options(self):
+        """설정 화면에서 고른 (모델, GPU 사용, 모든 줄 넣기). 필요하면 GPU 설치를 묻는다."""
+        use_gpu, self.gpu_note = DEVICES[self.c_device.currentText()], ""
+        if use_gpu and not gpu.available():
+            use_gpu, self.gpu_note = False, " (NVIDIA GPU를 찾지 못함)"
+        if use_gpu and not gpu.installed():
+            use_gpu = QMessageBox.question(
+                self, "GPU 가속 설치", "GPU를 쓰려면 NVIDIA 가속 파일 약 1.3GB를 한 번 내려받아야 합니다.\n"
+                "(C 드라이브 여유 공간 5GB 필요)\n\n지금 받을까요? '아니요'를 누르면 이번에는 CPU로 합니다."
+            ) == QMessageBox.Yes
+        return MODELS[self.c_model.currentText()], use_gpu, self.k_all.isChecked()
+
+    def get_vocals(self, video, use_gpu, start=None, end=None):
+        """(작업 스레드) 목소리만 뽑는다."""
+        if use_gpu and not gpu.installed():
+            gpu.install(lambda p: self.report(f"GPU 가속 파일 내려받는 중 {p:.0%}", p * 100))
+        self.report("소리 추출 중")
+        audio = core.load_audio(video, start, end)
+        self.report("보컬 분리 준비 중 (처음 한 번은 AI 모델을 내려받습니다)")
+        return core.to_16k(core.separate_vocals(
+            audio, lambda p: self.report(f"보컬 분리 중 {p:.0%}", p * 50)))
+
+    def produce(self, video, lines, lang, model, use_gpu, everything):
+        """(작업 스레드) 영상 하나의 자막을 만든다: (자막들, 쓴 장치, 목소리)."""
+        vocals = self.get_vocals(video, use_gpu)
+        self.report("음성 인식 준비 중 (처음 한 번은 최대 3GB를 내려받아 오래 걸립니다)")
+        (words, lang_used), used, whisper = self.with_whisper(model, use_gpu, lambda m, where: core.transcribe(
+            m, vocals, lang, [g[0] for g in lines],
+            lambda p: self.report(f"노래 듣고 가사 맞추는 중 ({where}) {p:.0%}", 50 + p * 50)))
+        self.report("가사와 맞추는 중", 99)
+        cues = core.make_cues(words, lines, vocals, everything, whisper, lang_used)
+        if not cues:
+            raise core.AppError("노래에서 이 가사를 찾지 못했습니다.\n가사와 언어 설정이 맞는지 확인하세요.")
+        return cues, used, vocals
+
+    def with_whisper(self, model, use_gpu, job):
+        """job(모델, 장치 이름)을 GPU로 시도하고, 안 되면 CPU로 처음부터 다시 한다. 모델은 다음에도 쓰게 둔다."""
         used = "CPU"
         if use_gpu:
             try:
+                if self.whisper[:2] == (model, "GPU"):
+                    return job(self.whisper[2], "GPU"), "GPU", self.whisper[2]
                 compute = gpu.pick_compute(model)
                 if compute:
                     gpu.load_dlls()
+                    self.whisper = (None, None, None)
                     whisper = core.load_whisper(model, "cuda", compute)
-                    words = core.transcribe(whisper, vocals, lang, lines, progress("GPU"))
+                    result = job(whisper, "GPU")
                     gpu.remember(model, compute)
-                    return words, "GPU", whisper
+                    self.whisper = (model, "GPU", whisper)
+                    return result, "GPU", whisper
             except (RuntimeError, OSError, ValueError):  # 메모리 부족, DLL 문제 등
                 gpu.log(traceback.format_exc())
+            self.whisper = (None, None, None)
             used = "GPU 실행에 실패해 CPU 사용"
             self.report("GPU를 쓸 수 없어 CPU로 바꾸는 중")
-        whisper = core.load_whisper(model)
-        return core.transcribe(whisper, vocals, lang, lines, progress("CPU")), used, whisper
+        if self.whisper[:2] != (model, "CPU"):
+            self.whisper = (None, None, None)
+            self.whisper = (model, "CPU", core.load_whisper(model))
+        return job(self.whisper[2], "CPU"), used, self.whisper[2]
+
+    def redo(self):
+        """선택한 줄만 다시 듣고 맞춘다. 글자와 다른 줄은 그대로 둔다."""
+        rows = self.rows()
+        if not rows or self.busy:
+            return
+        if rows != list(range(rows[0], rows[-1] + 1)):
+            self.set_status("서로 이어진 줄만 선택하세요. 첫 줄을 누르고 Shift를 누른 채 끝 줄을 누르면 됩니다.", 0)
+            return
+        old = [replace(c) for c in self.cues]
+        first, last = rows[0], rows[-1]
+        prev = old[first - 1] if first else None
+        nxt = old[last + 1] if last + 1 < len(old) else None
+        # 앞뒤 줄의 소리를 이 줄로 착각하지 않게, 앞뒤 한 줄씩 함께 들려주고 결과는 선택한 줄만 쓴다
+        a = max(0.0, prev.start - 0.3 if prev else old[first].start - 6)
+        b = min(self.line.total, nxt.end + 0.3 if nxt else old[last].end + 8)
+        around = [c for c in (prev, *old[first:last + 1], nxt) if c]
+        skip = 1 if prev else 0
+        groups = [c.text.split("\n") for c in around]
+        lang = core.lyric_language([g[0] for g in groups], LANGS[self.c_lang.currentText()])
+        model, use_gpu, _ = self.options()
+        video, ready = self.video, self.vocals
+
+        def work():
+            if ready is not None:
+                clip = ready[int(a * 16000):int(b * 16000)]
+            else:
+                clip = self.get_vocals(video, use_gpu, a, b)
+            self.report("선택한 줄을 다시 듣는 중")
+            got = self.with_whisper(model, use_gpu, lambda m, _: core.realign(m, clip, lang, groups))[0]
+            return got[skip:skip + len(rows)]
+
+        def done(new):
+            self.snapshot()
+            low = prev.start + core.MIN_LEN if prev else 0.0
+            for k, (r, n) in enumerate(zip(rows, new)):
+                high = (nxt.start if nxt else float("inf")) - core.MIN_LEN * (len(rows) - k)
+                start = max(low, min(float(n.start) + a, high))
+                self.cues[r] = core.Cue(start, max(float(n.end) + a, start + core.MIN_LEN), old[r].text, n.review)
+                low = start + core.MIN_LEN
+            for x, y in zip(self.cues[max(0, first - 1):last + 1], self.cues[max(1, first):last + 2]):
+                if x.end > y.start or (x is self.cues[first - 1] if first else False) and y.start - x.end < 1.0:
+                    x.end = y.start
+            self.refresh(rows)
+            moved = max(abs(self.cues[r].start - old[r].start) for r in rows)
+            self.set_status(f"{len(rows)}줄을 다시 맞췄습니다. 가장 많이 옮긴 줄은 {moved:.2f}초입니다. "
+                            "마음에 안 들면 되돌리기(Ctrl+Z)를 누르세요.", 100)
+        self.start(work, done)
+
+    # ------------------------------------------------ 여러 곡 작업
+
+    def build_batch(self):
+        left = QVBoxLayout()
+        left.addWidget(label("여러 곡 작업", "head"))
+        tip = label("영상을 여러 개 넣고 곡마다 가사를 붙여 넣으세요. 영상과 이름이 같은 txt 파일이 있으면 가사를 자동으로 "
+                    "가져옵니다. 언어, 정확도, 장치는 가사 입력 화면의 설정을 씁니다.", "dim")
+        tip.setWordWrap(True)
+        left.addWidget(tip)
+        self.jobs = []
+        self.t_jobs = QTableWidget(0, 3)
+        self.t_jobs.setHorizontalHeaderLabels(["영상", "가사", "상태"])
+        h = self.t_jobs.horizontalHeader()
+        h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        h.setSectionResizeMode(0, QHeaderView.Stretch)
+        h.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.t_jobs.setColumnWidth(1, 90)
+        self.t_jobs.verticalHeader().hide()
+        self.t_jobs.setShowGrid(False)
+        self.t_jobs.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.t_jobs.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.t_jobs.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.t_jobs.itemSelectionChanged.connect(self.show_job)
+        self.t_jobs.cellDoubleClicked.connect(lambda r, _: self.open_job(r))
+        left.addWidget(self.t_jobs, 1)
+        row = QHBoxLayout()
+        self.b_job_add = self.button("영상 추가", self.add_jobs)
+        self.b_job_del = self.button("목록에서 빼기", self.remove_job)
+        self.b_job_open = self.button("편집으로 열기", lambda: self.open_job(self.t_jobs.currentRow()),
+                                      "완성된 곡을 편집 화면에서 엽니다.")
+        for b in (self.b_job_add, self.b_job_del, self.b_job_open):
+            row.addWidget(b)
+        row.addStretch(1)
+        left.addLayout(row)
+        right = QVBoxLayout()
+        self.l_job = label("가사", "head")
+        right.addWidget(self.l_job)
+        self.t_job = QPlainTextEdit()
+        self.t_job.textChanged.connect(self.on_job_text)
+        right.addWidget(self.t_job, 1)
+        self.k_job_burn = QCheckBox("자막을 입힌 영상까지 저장")
+        self.k_job_burn.setToolTip("끄면 SRT만 저장합니다. 확인하기 전의 자막이 그대로 입혀지니 주의하세요.")
+        right.addWidget(self.k_job_burn)
+        self.b_job_run = self.button("모두 시작", self.run_jobs, name="primary")
+        right.addWidget(self.b_job_run)
+        page = QWidget()
+        lay = QHBoxLayout(page)
+        lay.setContentsMargins(0, 6, 0, 6)
+        lay.addWidget(panel(left), 3)
+        lay.addWidget(panel(right), 2)
+        return page
+
+    def add_jobs(self, paths=None):
+        if paths is None:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "영상 선택", "", f"영상 ({' '.join('*' + e for e in VIDEO_EXT)});;모든 파일 (*)")
+        have = {j["video"] for j in self.jobs}
+        for p in map(Path, paths):
+            if p in have:
+                continue
+            lyrics, txt = "", p.with_suffix(".txt")
+            if txt.is_file():
+                try:
+                    lyrics = core.read_text(txt)
+                except (core.AppError, OSError):
+                    pass
+            self.jobs.append({"video": p, "lyrics": lyrics, "state": "대기", "done": False})
+        self.refresh_jobs(len(self.jobs) - 1)
+
+    def refresh_jobs(self, select=None):
+        if select is None:
+            select = self.t_jobs.currentRow()
+        self.t_jobs.blockSignals(True)
+        self.t_jobs.setRowCount(len(self.jobs))
+        for i, j in enumerate(self.jobs):
+            n = len(self.job_lines(j))
+            for c, v in enumerate((j["video"].name, f"자막 {n}개" if n else "없음", j["state"])):
+                item = QTableWidgetItem(v)
+                item.setToolTip(v)
+                self.t_jobs.setItem(i, c, item)
+        self.t_jobs.blockSignals(False)
+        if self.jobs:
+            self.t_jobs.selectRow(max(0, min(select, len(self.jobs) - 1)))
+        self.show_job()
+
+    def job_lines(self, job):
+        return core.lyric_groups(job["lyrics"], FORMATS[self.c_format.currentText()])
+
+    def show_job(self):
+        r = self.t_jobs.currentRow()
+        job = self.jobs[r] if 0 <= r < len(self.jobs) else None
+        self.l_job.setText(f"가사: {job['video'].name}" if job else "가사")
+        text = job["lyrics"] if job else ""
+        if text != self.t_job.toPlainText():
+            self.t_job.blockSignals(True)
+            self.t_job.setPlainText(text)
+            self.t_job.blockSignals(False)
+        self.update_buttons()
+
+    def on_job_text(self):
+        r = self.t_jobs.currentRow()
+        if 0 <= r < len(self.jobs):
+            job = self.jobs[r]
+            job["lyrics"] = self.t_job.toPlainText()
+            if job["state"] != "대기":
+                job["state"], job["done"] = "대기", False
+                self.t_jobs.item(r, 2).setText("대기")
+            n = len(self.job_lines(job))
+            self.t_jobs.item(r, 1).setText(f"자막 {n}개" if n else "없음")
+            self.update_buttons()
+
+    def remove_job(self):
+        r = self.t_jobs.currentRow()
+        if 0 <= r < len(self.jobs):
+            del self.jobs[r]
+            self.refresh_jobs(r)
+
+    def open_job(self, r):
+        if 0 <= r < len(self.jobs) and not self.busy:
+            self.open_video(str(self.jobs[r]["video"]), restore=True)
+
+    def on_job_state(self, r, text, done):
+        self.jobs[r]["state"], self.jobs[r]["done"] = text, done
+        self.t_jobs.item(r, 2).setText(text.replace("\n", " "))
+        self.t_jobs.item(r, 2).setToolTip(text)
+
+    def run_jobs(self):
+        self.autosave()
+        chosen = LANGS[self.c_lang.currentText()]
+        model, use_gpu, everything = self.options()
+        burn, fast, style = self.k_job_burn.isChecked(), self.fast, replace(self.style_)
+        tall_now = self.view.size_px[0] < self.view.size_px[1]
+        todo = []
+        for i, j in enumerate(self.jobs):
+            lines = self.job_lines(j)
+            if lines and not j["done"]:
+                todo.append((i, j["video"], j["lyrics"], lines,
+                             core.lyric_language([g[0] for g in lines], chosen)))
+
+        def one(video, lyrics, lines, lang):
+            project = core.project_path(AUTOSAVE, video)
+            size = core.video_size(video)
+            cues, _, vocals = self.produce(video, lines, lang, model, use_gpu, everything)
+            if project.is_file():  # 이 영상에서 편집하던 것이 있으면 한 벌 남겨 둔다
+                os.replace(project, project.with_suffix(".bak"))
+            core.save_project(project, self.project_data(video, cues, lyrics, 0.0, core.peaks(vocals, 16000)))
+            srt = core.free_path(video.with_suffix(".srt"))
+            core.write_srt(cues, srt)
+            n = sum(bool(c.review) for c in cues)
+            text = f"완료, 자막 {len(cues)}줄" + (f" (확인할 줄 {n}개)" if n else "")
+            if burn:
+                look = replace(style)
+                if any(core.JA.search(c.text) for c in cues) and look.font not in core.FONTS:
+                    look = replace(look, **PRESETS["명조"])
+                tall = size[0] < size[1]
+                if tall != tall_now:
+                    look.margin = 18 if tall else 7
+                core.burn(video, cues, core.free_path(video.with_name(video.stem + "_자막.mp4")), look,
+                          lambda p: self.report(f"영상에 자막을 입히는 중 {p:.0%}", p * 100), fast)
+            return text
+
+        def work():
+            good = 0
+            for n, (i, video, lyrics, lines, lang) in enumerate(todo, 1):
+                self.prefix = f"[{n}/{len(todo)}] {video.name}: "
+                self.job_state.emit(i, "작업 중", False)
+                try:
+                    text = one(video, lyrics, lines, lang)
+                    good += 1
+                    self.job_state.emit(i, text, True)
+                except Cancelled:
+                    self.job_state.emit(i, "취소됨", False)
+                    raise
+                except Exception as e:  # 한 곡이 실패해도 나머지는 계속한다
+                    if not isinstance(e, core.AppError):
+                        gpu.log(traceback.format_exc())
+                    self.job_state.emit(i, f"실패: {str(e)[:200] or type(e).__name__}", False)
+            return good
+
+        def done(good):
+            names = {v for _, v, *_ in todo}
+            if self.video in names:  # 열려 있던 영상이면 새 자막으로 바꿔 준다
+                self.open_video(str(self.video), restore=True)
+                self.pages.setCurrentIndex(2)
+                self.update_buttons()
+            self.set_status(f"{len(todo)}곡 중 {good}곡을 마쳤습니다. 두 번 누르면 편집 화면에서 열립니다.", 100)
+        self.start(work, done)
 
     # ------------------------------------------------ 재생
 
@@ -1280,11 +1616,15 @@ class Window(QMainWindow):
             return
         video, cues, style = self.video, [replace(c) for c in self.cues], replace(self.style_)
 
-        def done(_):
-            self.set_status(f"저장했습니다: {path}", 100)
+        fast = self.fast
+        if fast:
+            self.set_status("그래픽카드를 확인하는 중", None)
+
+        def done(used):
+            self.set_status(f"저장했습니다: {path}  [저장: {used}]", 100)
             QMessageBox.information(self, "완료", f"자막 영상을 저장했습니다.\n{path}")
         self.start(lambda: core.burn(video, cues, path, style, lambda p: self.report(
-            f"영상에 자막을 입히는 중 {p:.0%}", p * 100)), done)
+            f"영상에 자막을 입히는 중 {p:.0%}", p * 100), fast), done)
 
     # ------------------------------------------------ 키보드, 창
 
@@ -1315,8 +1655,12 @@ class Window(QMainWindow):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        self.open_video(next(u.toLocalFile() for u in e.mimeData().urls()
-                             if u.toLocalFile().lower().endswith(VIDEO_EXT)))
+        videos = [u.toLocalFile() for u in e.mimeData().urls() if u.toLocalFile().lower().endswith(VIDEO_EXT)]
+        if len(videos) > 1 or self.pages.currentIndex() == 2:
+            self.show_batch()
+            self.add_jobs(videos)
+        else:
+            self.open_video(videos[0])
 
     def closeEvent(self, e):
         if self.busy and QMessageBox.question(self, "종료", "작업 중입니다. 그만두고 닫을까요?") != QMessageBox.Yes:
@@ -1363,7 +1707,7 @@ def selftest(report):
             lines.append(f"japanese ok {''.join(c for c, _ in core.units('弱い光'))}")
             lines.append(f"features ok {FeatureExtractor()(mono).shape}")
             seen = []
-            core.burn(v, [core.Cue(0, 2.5, "Hello 자막")], o, core.Style(), seen.append)
+            core.burn(v, [core.Cue(0, 2.5, "Hello 자막")], o, core.Style(), seen.append, True)
             lines.append(f"burn ok {o.stat().st_size} {core.video_size(o)} progress={seen[-1:]}")
             if os.environ.get("SELFTEST_GPU"):
                 if not gpu.installed():

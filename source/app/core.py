@@ -38,11 +38,11 @@ class Cue:
 SR = 44100
 
 
-def ffmpeg(args, data=None, cwd=None):
+def ffmpeg(args, data=None, cwd=None, timeout=None):
     from imageio_ffmpeg import get_ffmpeg_exe
     io = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
     p = subprocess.run([get_ffmpeg_exe(), "-y", "-v", "error", *map(str, args)],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, timeout=timeout,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **io)
     if p.returncode:
         raise AppError("영상 처리 실패:\n" + p.stderr.decode("utf-8", "replace")[-800:])
@@ -68,10 +68,12 @@ def has_audio(video):
         return bool(f.streams.audio)
 
 
-def load_audio(video):
+def load_audio(video, start=None, end=None):
+    """소리를 읽는다. start, end(초)를 주면 그 구간만."""
     if not has_audio(video):
         raise AppError("이 영상에는 소리가 없습니다.")
-    raw = ffmpeg(["-i", video, "-map", "0:a:0", "-f", "f32le", "-ac", 2, "-ar", SR, "-"])
+    part = [] if start is None else ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}"]
+    raw = ffmpeg([*part, "-i", video, "-map", "0:a:0", "-f", "f32le", "-ac", 2, "-ar", SR, "-"])
     audio = np.frombuffer(raw, np.float32).reshape(-1, 2).T
     if audio.shape[1] < SR:
         raise AppError("영상에 소리가 없거나 너무 짧습니다.")
@@ -501,6 +503,25 @@ def make_cues(words, groups, vocals, everything=True, model=None, lang=None):
     return polish(snap_starts(cues, vocals))
 
 
+def realign(model, clip, lang, groups):
+    """이 구간에서 groups가 차례로 한 번씩 불린다고 보고 다시 맞춘다. 줄마다 자막 하나를 돌려준다."""
+    words, lang = transcribe(model, clip, lang, [g[0] for g in groups], lambda p: None)
+    cues = make_cues(words, groups, clip, True, model, lang)
+    if not cues:
+        cues = polish(snap_starts(fill_missing([], groups, clip, model, lang), clip))
+    best = {}
+    for c in cues:
+        if c.line not in best or getattr(c, "hits", 0) > getattr(best[c.line], "hits", 0):
+            best[c.line] = c
+    out = [best[i] for i in range(len(groups))]
+    for a, b in zip(out, out[1:]):
+        if b.start < a.start + MIN_LEN:
+            b.start, b.review = a.start + MIN_LEN, "인식 안 됨, 위치 추정"
+        a.end = min(a.end, b.start)
+        b.end = max(b.end, b.start + MIN_LEN)
+    return out
+
+
 def force_align(model, audio, lang, texts, a, b):
     """a~b초에서 texts가 차례로 불린다고 보고 각 줄의 (시작, 끝)을 찾는다. 실패하면 None."""
     if not 0.5 < b - a < 29.5:
@@ -840,7 +861,55 @@ def duration(video):
         return (f.duration or 0) / 1e6
 
 
-def burn(video, cues, out, style, progress=lambda p: None):
+ENCODERS = {  # 위에서부터 되는 것을 쓴다
+    "NVIDIA 그래픽카드": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"],
+    "인텔 그래픽": ["-c:v", "h264_qsv", "-global_quality", "19"],
+    "AMD 그래픽카드": ["-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20"],
+}
+CPU_ENCODER = ["-c:v", "libx264", "-crf", "18"]
+_encoder = None
+
+
+def find_encoder():
+    """이 PC에서 실제로 되는 그래픽카드 인코더 이름. 없으면 빈 문자열."""
+    global _encoder
+    if _encoder is None:
+        _encoder = ""
+        for name, args in ENCODERS.items():
+            try:
+                ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=0.3", *args, "-pix_fmt", "yuv420p",
+                        "-f", "null", "-"], timeout=30)
+                _encoder = name
+                break
+            except (AppError, OSError, subprocess.TimeoutExpired):
+                continue
+    return _encoder
+
+
+def burn(video, cues, out, style, progress=lambda p: None, fast=False):
+    """자막을 입혀 저장하고, 쓴 인코더 이름을 돌려준다. 그래픽카드로 실패하면 CPU로 다시 한다."""
+    name = find_encoder() if fast else ""
+    if name:
+        try:
+            encode(video, cues, out, style, progress, ENCODERS[name])
+            return name
+        except AppError:
+            if Path(out).resolve() == Path(video).resolve():
+                raise
+    encode(video, cues, out, style, progress, CPU_ENCODER)
+    return "CPU"
+
+
+def free_path(path):
+    """이미 있는 파일을 덮어쓰지 않도록 비어 있는 이름을 고른다."""
+    path, n = Path(path), 2
+    while path.exists():
+        path = path.with_name(re.sub(r" \(\d+\)$", "", path.stem) + f" ({n})" + path.suffix)
+        n += 1
+    return path
+
+
+def encode(video, cues, out, style, progress, codec):
     from imageio_ffmpeg import get_ffmpeg_exe
     video, out = Path(video).resolve(), Path(out).resolve()
     if out == video:
@@ -855,8 +924,8 @@ def burn(video, cues, out, style, progress=lambda p: None):
         with open(Path(tmp) / "err.txt", "w+b") as err:
             p = subprocess.Popen(
                 [get_ffmpeg_exe(), "-y", "-v", "error", "-progress", "pipe:1", "-i", str(video),
-                 "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,ass=s.ass:fontsdir=fonts", "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264",
-                 "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "320k",
+                 "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,ass=s.ass:fontsdir=fonts", "-map", "0:v:0", "-map", "0:a?", *codec,
+                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "320k",
                  "-movflags", "+faststart", str(out)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, cwd=tmp,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
