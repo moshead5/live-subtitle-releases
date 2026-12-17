@@ -10,6 +10,7 @@ if sys.stderr is None:
 # Qt보다 먼저 불러와야 한다. 순서가 바뀌면 Windows에서 torch DLL 초기화가 실패할 수 있다.
 import torch  # noqa: F401, I001
 
+import base64
 import json
 import tempfile
 import threading
@@ -27,6 +28,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
                                QScrollBar, QSplitter, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
+
+import numpy as np
 
 import core
 import gpu
@@ -49,6 +52,8 @@ PRESETS = {
     "얇게": dict(color="#ffffff", outline_color="#303030", outline=3, box=False, bold=False, soft=False),
 }
 SETTINGS = gpu.ROOT / "settings.json"
+AUTOSAVE = gpu.ROOT / "autosave"
+KEEP_PROJECTS = 50
 
 
 class Cancelled(Exception):
@@ -83,7 +88,8 @@ class Window(QMainWindow):
         self.setAcceptDrops(True)
         self.video = None
         self.cues, self.undo_stack = [], []
-        self.dirty = self.busy = self.cancel = self.filling = False
+        self.busy = self.cancel = self.filling = False
+        self.project = self.last_saved = self.recent_video = None
         self.style_ = core.Style(font=ui.default_font())
         self.dark = True
         self.load_settings()
@@ -115,6 +121,11 @@ class Window(QMainWindow):
         self.timer = QTimer(self, interval=33)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
+
+        self.save_timer = QTimer(self, interval=2000)
+        self.save_timer.timeout.connect(self.autosave)
+        self.save_timer.start()
+        self.show_recent()
 
         self.status.connect(self.set_status)
         self.finished.connect(self.on_finished)
@@ -197,10 +208,9 @@ class Window(QMainWindow):
         if self.busy:
             QMessageBox.information(self, "작업 중", "지금 작업이 끝난 뒤 다시 눌러 주세요.")
             return
-        if not self.keep_edits():
-            return
 
         def go(_=None):
+            self.autosave()
             updater.restart()
             os._exit(0)
         if not self.update_info["full"]:
@@ -219,7 +229,9 @@ class Window(QMainWindow):
         row = QHBoxLayout()
         self.l_status = label("", "dim")
         self.b_cancel = self.button("작업 취소", self.request_cancel)
+        self.l_saved = label("", "dim")
         row.addWidget(self.l_status, 1)
+        row.addWidget(self.l_saved)
         row.addWidget(self.b_cancel)
         col.addWidget(self.bar)
         col.addLayout(row)
@@ -255,6 +267,8 @@ class Window(QMainWindow):
         left.addStretch(1)
         self.b_srt_in = self.button("SRT 자막 불러오기", self.load_srt, "이미 만든 자막을 이어서 편집합니다.")
         self.b_make = self.button("자막 만들기", self.make, name="primary")
+        self.b_recent = self.button("최근 작업 이어하기", self.open_recent)
+        left.addWidget(self.b_recent)
         left.addWidget(self.b_srt_in)
         left.addWidget(self.b_make)
         lp = panel(left)
@@ -639,18 +653,73 @@ class Window(QMainWindow):
 
     # ------------------------------------------------ 영상, 자막 만들기
 
-    def keep_edits(self):
-        """저장하지 않은 편집을 버려도 되는지 확인한다."""
-        return not self.dirty or QMessageBox.question(
-            self, "저장하지 않은 자막", "저장하지 않은 자막이 있습니다. 버리고 계속할까요?") == QMessageBox.Yes
+    def autosave(self):
+        """바뀐 것이 있으면 저장한다. 2초마다, 그리고 창을 닫거나 다른 영상을 열기 직전에 부른다."""
+        if not self.video or not self.cues or self.line.press:
+            return
+        cues = [[round(float(c.start), 3), round(float(c.end), 3), c.text, c.review] for c in self.cues]
+        lyrics = self.t_lyrics.toPlainText()
+        if (cues, lyrics) == self.last_saved:
+            return
+        voice = self.line.voice
+        if voice is not None:
+            voice = base64.b64encode((np.clip(voice, 0, 1) * 255).astype(np.uint8).tobytes()).decode()
+        try:
+            core.save_project(self.project, {
+                "version": VERSION, "time": time.time(), "video": str(self.video), "cues": cues,
+                "lyrics": lyrics, "pos": self.now(), "voice": voice or ""})
+        except OSError as e:
+            self.l_saved.setText(f"자동 저장 실패: {e.strerror or e}")
+            return
+        self.last_saved = (cues, lyrics)
+        self.l_saved.setText(time.strftime("자동 저장됨 %H:%M:%S"))
 
-    def open_video(self, path=None):
+    def recent(self):
+        """영상 파일이 아직 있는 가장 최근 작업. 오래된 것은 정리한다."""
+        try:
+            files = sorted(AUTOSAVE.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+            for f in files[KEEP_PROJECTS:]:
+                f.unlink()
+        except OSError:
+            return None
+        for f in files[:10]:
+            d = core.load_project(f)
+            if d and Path(d["video"]).is_file():
+                return d
+        return None
+
+    def show_recent(self):
+        d = self.recent()
+        self.b_recent.setVisible(d is not None and not self.video)
+        if d:
+            self.recent_video = d["video"]
+            self.b_recent.setToolTip(f"{Path(d['video']).name}, 자막 {len(d['cues'])}줄")
+
+    def open_recent(self):
+        self.open_video(self.recent_video, restore=True)
+
+    def restore(self, d):
+        self.t_lyrics.setPlainText(d["lyrics"])
+        if d["voice"]:
+            try:
+                self.line.voice = np.frombuffer(base64.b64decode(d["voice"]), np.uint8).astype(np.float32) / 255
+            except ValueError:
+                pass
+        self.set_cues(d["cues"])
+        self.show_editor()
+        self.seek(d["pos"])
+        self.last_saved = None
+        self.set_status(f"편집하던 자막 {len(d['cues'])}줄을 불러왔습니다.", 0)
+
+    def open_video(self, path=None, restore=False):
         if not path:
             path, _ = QFileDialog.getOpenFileName(
                 self, "영상 선택", "", f"영상 ({' '.join('*' + e for e in VIDEO_EXT)});;모든 파일 (*)")
-        if not path or not self.keep_edits():
+        if not path:
             return
+        self.autosave()
         try:
+            project = core.project_path(AUTOSAVE, path)
             size = core.video_size(path)
         except Exception:
             QMessageBox.critical(self, "오류", "이 영상을 열 수 없습니다. 다른 파일로 시도하세요.")
@@ -658,6 +727,9 @@ class Window(QMainWindow):
         was_tall = self.view.size_px[0] < self.view.size_px[1]
         tall = size[0] < size[1]
         self.video = Path(path)
+        self.project, self.last_saved = project, None
+        self.l_saved.setText("")
+        self.b_recent.hide()
         self.view.size_px, self.view.image, self.view.message = size, None, ""
         self.l_video.setText(self.video.name)
         self.l_drop.setText(f"{self.video.name}\n{size[0]}×{size[1]}")
@@ -670,6 +742,19 @@ class Window(QMainWindow):
         self.pages.setCurrentIndex(0)
         self.update_buttons()
         self.set_status("가사를 붙여 넣고 '자막 만들기'를 누르세요.", 0)
+        saved = core.load_project(project)
+        if saved and not restore:
+            when = time.strftime("%m월 %d일 %H:%M", time.localtime(saved["time"]))
+            restore = QMessageBox.question(
+                self, "이어서 편집", f"이 영상에서 편집하던 자막 {len(saved['cues'])}줄이 있습니다. ({when})\n"
+                "이어서 편집할까요?") == QMessageBox.Yes
+            if not restore:  # 새로 시작해도 예전 작업은 한 벌 남겨 둔다
+                try:
+                    os.replace(project, project.with_suffix(".bak"))
+                except OSError:
+                    pass
+        if saved and restore:
+            self.restore(saved)
 
     def load_waveform(self):
         self.line.peaks = self.line.voice = None
@@ -688,8 +773,10 @@ class Window(QMainWindow):
             self.line.peaks = data
             self.line.update()
 
-    def set_cues(self, cues, dirty=False):
-        self.cues, self.undo_stack, self.dirty = cues, [], dirty
+    def set_cues(self, cues, undoable=False):
+        """undoable이면 되돌리기로 이전 자막 전체를 되살릴 수 있다."""
+        old = self.cues
+        self.cues, self.undo_stack = cues, [old] if undoable and old else []
         self.refresh(0 if cues else None)
 
     def show_editor(self):
@@ -704,7 +791,7 @@ class Window(QMainWindow):
 
     def load_srt(self):
         path, _ = QFileDialog.getOpenFileName(self, "SRT 불러오기", str(self.video.parent), "SRT 자막 (*.srt)")
-        if not path or not self.keep_edits():
+        if not path:
             return
         try:
             cues = sorted(core.read_srt(path), key=lambda c: c.start)
@@ -714,7 +801,7 @@ class Window(QMainWindow):
         if not cues:
             QMessageBox.critical(self, "오류", "이 파일에서 자막을 찾지 못했습니다.")
             return
-        self.set_cues(cues)
+        self.set_cues(cues, undoable=True)
         self.show_editor()
         self.set_status(f"자막 {len(cues)}줄을 불러왔습니다.", 0)
 
@@ -722,8 +809,6 @@ class Window(QMainWindow):
         lines = core.lyric_groups(self.t_lyrics.toPlainText(), FORMATS[self.c_format.currentText()])
         if not lines:
             QMessageBox.warning(self, "가사 필요", "가사를 먼저 붙여 넣으세요.")
-            return
-        if not self.keep_edits():
             return
         video, lang = self.video, LANGS[self.c_lang.currentText()]
         model = MODELS[self.c_model.currentText()]
@@ -760,7 +845,7 @@ class Window(QMainWindow):
 
         def done(result):
             cues, used, self.line.voice = result
-            self.set_cues(cues, dirty=True)
+            self.set_cues(cues, undoable=True)
             if not self.line.scale:
                 self.line.scale = self.line.span() / min(30.0, self.line.total)  # 30초씩 보이게
             self.line.set_left(cues[0].start - 2)
@@ -943,7 +1028,6 @@ class Window(QMainWindow):
     def snapshot(self):
         self.undo_stack.append([replace(c) for c in self.cues])
         del self.undo_stack[:-200]
-        self.dirty = True
 
     def undo(self):
         if self.undo_stack and not self.busy:
@@ -1187,7 +1271,6 @@ class Window(QMainWindow):
             except OSError as e:
                 QMessageBox.critical(self, "저장 실패", str(e))
                 return
-            self.dirty = False
             self.set_status(f"저장했습니다: {path}", 100)
 
     def burn(self):
@@ -1238,9 +1321,8 @@ class Window(QMainWindow):
     def closeEvent(self, e):
         if self.busy and QMessageBox.question(self, "종료", "작업 중입니다. 그만두고 닫을까요?") != QMessageBox.Yes:
             e.ignore()
-        elif not self.busy and not self.keep_edits():
-            e.ignore()
         else:
+            self.autosave()
             e.accept()
             os._exit(0)
 
@@ -1257,6 +1339,7 @@ def make_app():
 
 
 def selftest(report):
+    global AUTOSAVE
     """빌드 점검: exe 안에서 모든 부품이 실제로 동작하는지 확인한다(모델 다운로드 제외)."""
     lines = []
     try:
@@ -1268,6 +1351,7 @@ def selftest(report):
         lines.append(f"import ok, int8={'int8' in ctranslate2.get_supported_compute_types('cpu')}")
         app = make_app()
         with tempfile.TemporaryDirectory(prefix="한글 폴더 ", ignore_cleanup_errors=True) as tmp:
+            AUTOSAVE = Path(tmp) / "autosave"
             v, o = Path(tmp) / "영상 원본.mp4", Path(tmp) / "영상 결과.mp4"
             core.ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=640x360:d=6", "-f", "lavfi", "-i", "sine=d=6",
                          "-shortest", v])
@@ -1302,6 +1386,11 @@ def selftest(report):
                          f"err={w.player.errorString()!r}")
             if w.view.image is None or w.now() < 1:
                 raise RuntimeError("preview does not play")
+            w.autosave()
+            back = core.load_project(w.project)
+            if not back or [c.text for c in back["cues"]] != [c.text for c in w.cues]:
+                raise RuntimeError("autosave does not round-trip")
+            lines.append("autosave ok")
             w.player.stop()
             w.player.setSource(QUrl())
         lines.append("PASS")

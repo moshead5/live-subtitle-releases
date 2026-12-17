@@ -1,4 +1,7 @@
 """가사 자막 생성 핵심 로직: 보컬 분리 -> 음성 인식 -> 가사 정렬 -> 자막 입히기."""
+import hashlib
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -871,6 +874,39 @@ def burn(video, cues, out, style, progress=lambda p: None):
             if code:
                 err.seek(0)
                 raise AppError("영상 저장 실패:\n" + err.read().decode("utf-8", "replace")[-800:])
+
+
+# ---------------------------------------------------------------- 자동 저장
+
+def project_path(folder, video):
+    """영상 이름과 크기로 찾으므로, 영상을 다른 폴더로 옮겨도 이어서 작업할 수 있다."""
+    video = Path(video)
+    key = f"{video.name.lower()}|{video.stat().st_size}"
+    return Path(folder) / (hashlib.sha256(key.encode()).hexdigest()[:20] + ".json")
+
+
+def save_project(path, data):
+    """쓰다가 꺼져도 이전 파일이 남도록, 임시 파일에 다 쓴 뒤 바꿔치기한다."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_project(path):
+    """저장된 작업. 없거나 깨졌으면 None."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        cues = [Cue(float(s), float(e), str(t), str(r)) for s, e, t, r in d["cues"]]
+        if not cues or any(c.end <= c.start for c in cues):
+            return None
+        return {"cues": cues, "lyrics": str(d.get("lyrics", "")), "video": str(d.get("video", "")),
+                "pos": float(d.get("pos", 0)), "voice": str(d.get("voice", "")), "time": float(d.get("time", 0))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 # ---------------------------------------------------------------- 싱크 편집
