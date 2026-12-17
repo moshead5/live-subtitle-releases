@@ -1871,6 +1871,60 @@ def log_crash(kind, error, tb):
     gpu.log("[앱 오류] v" + VERSION + "\n" + "".join(traceback.format_exception(kind, error, tb)))
 
 
+def close_frozen(seconds=15):
+    """전에 켠 이 앱이 멈춘 채 남아 있으면 끝낸다. 계속 멈춰 있을 때만이고, 잘 움직이는 창은 건드리지 않는다."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return []
+    import ctypes
+    from ctypes import wintypes as wt
+    user, kernel = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    visit = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    user.EnumWindows.argtypes = [visit, wt.LPARAM]
+    user.IsHungAppWindow.argtypes = [wt.HWND]
+    user.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [wt.DWORD, wt.BOOL, wt.DWORD], wt.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    kernel.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    me = os.path.normcase(os.path.abspath(sys.executable))
+
+    def same_app(pid, end=False):
+        h = kernel.OpenProcess(0x1001, False, pid)  # 정보 읽기 + 끝내기
+        if not h:
+            return False
+        try:
+            name, size = ctypes.create_unicode_buffer(1024), wt.DWORD(1024)
+            ok = kernel.QueryFullProcessImageNameW(h, 0, name, ctypes.byref(size))
+            same = bool(ok) and os.path.normcase(name.value) == me
+            return bool(kernel.TerminateProcess(h, 1)) if same and end else same
+        finally:
+            kernel.CloseHandle(h)
+
+    def frozen():
+        found = set()
+
+        def each(window, _):
+            if user.IsHungAppWindow(window):
+                pid = wt.DWORD()
+                user.GetWindowThreadProcessId(window, ctypes.byref(pid))
+                if pid.value != os.getpid():
+                    found.add(pid.value)
+            return True
+        user.EnumWindows(visit(each), 0)
+        return {p for p in found if same_app(p)}
+
+    left = frozen()
+    for _ in range(seconds):
+        if not left:
+            return []
+        time.sleep(1)
+        left &= frozen()
+    closed = [p for p in left if same_app(p, True)]
+    if closed:
+        gpu.log(f"멈춰 있던 이전 창을 정리했습니다: {closed}")
+    return closed
+
+
 def watch_freeze(window):
     """화면이 10초 넘게 멈추면, 그 순간 어디에서 멈췄는지 autosave/freeze.txt에 남긴다."""
     try:
@@ -1910,6 +1964,7 @@ def main():
     QTimer.singleShot(3000, updater.started_ok)
     QTimer.singleShot(1000, w.check_update)
     threading.Thread(target=core.clean_leftovers, daemon=True).start()
+    threading.Thread(target=close_frozen, daemon=True).start()
     try:
         import pyi_splash
         pyi_splash.close()
