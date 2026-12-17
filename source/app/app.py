@@ -21,7 +21,7 @@ import traceback
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, QTranslator, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox,
@@ -1782,8 +1782,21 @@ class Window(QMainWindow):
             os._exit(0)
 
 
+class Korean(QTranslator):
+    """확인 창의 기본 버튼을 한국어로 보여 준다."""
+    WORDS = {"&Yes": "예(&Y)", "&No": "아니요(&N)", "OK": "확인", "Cancel": "취소", "Close": "닫기"}
+
+    def translate(self, context, text, *_):
+        return self.WORDS.get(text, "") if context in ("QPlatformTheme", "QDialogButtonBox") else ""
+
+    def isEmpty(self):
+        return False
+
+
 def make_app():
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.words = Korean(app)
+    app.installTranslator(app.words)
     app.setStyle("Fusion")
     app.setFont(QFont(ui.default_font(), 10))
     icon = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "icon.ico"
@@ -1862,10 +1875,12 @@ def watch_freeze(window):
     """화면이 10초 넘게 멈추면, 그 순간 어디에서 멈췄는지 autosave/freeze.txt에 남긴다."""
     try:
         AUTOSAVE.mkdir(parents=True, exist_ok=True)
-        file = open(AUTOSAVE / "freeze.txt", "w", encoding="utf-8")
+        path = AUTOSAVE / "freeze.txt"
+        if path.is_file() and "Timeout" in path.read_text("utf-8", "replace"):  # 지난번에 멈췄던 기록은 남겨 둔다
+            os.replace(path, AUTOSAVE / "freeze_last.txt")
+        file = open(path, "w", encoding="utf-8")
         file.write(f"v{VERSION}\n")
         file.flush()
-        faulthandler.enable(file)
     except (OSError, RuntimeError, ValueError):
         return
     window.freeze_file = file  # 열린 채로 두어야 멈춘 순간에도 쓸 수 있다

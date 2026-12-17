@@ -1,9 +1,9 @@
 {
-  "version": "1.9.3",
+  "version": "1.9.4",
   "runtime": 1,
-  "file": "app-1.9.3.zip",
-  "notes": "화면이 멈추면 원인을 기록하는 기능 추가",
-  "sha256": "9c6190ae0cb4e07829a4d3422dfc6223899f4bf76ab40460cef0da90aac5c8d6",
+  "file": "app-1.9.4.zip",
+  "notes": "앱을 켠 직후 드물게 멈출 수 있는 부분 정리, 멈춤 기록 보존, 확인 창 버튼을 한국어로",
+  "sha256": "c415f86cbed40bf705c2c23d00f304dce21b11eefb201c38d17993a6ec9591cf",
   "exe_url": "",
   "exe_sha256": ""
 }

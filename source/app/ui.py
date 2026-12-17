@@ -100,8 +100,13 @@ def make_font(style, height):
     return f
 
 
-def render_text(text, st, width, size_px, s, ratio):
-    """자막을 투명한 그림으로 그린다: (그림, 여백, 글자 너비, 글자 높이). 다른 스레드에서 불러도 된다."""
+def render_text(*args):
+    """자막을 투명한 그림으로 그린다: (그림, 여백, 글자 너비, 글자 높이)."""
+    return paint_text(*shape_text(*args))
+
+
+def shape_text(text, st, width, size_px, s, ratio):
+    """글자를 윤곽선으로 바꾼다. 글꼴을 쓰므로 화면 스레드에서만 부른다(두 곳에서 글꼴을 같이 만지지 않게)."""
     h = core.font_px(size_px, st) * s
     rows = []
     for raw, k in zip(text.split("\n"), core.line_scales(text, st)):
@@ -111,18 +116,23 @@ def render_text(text, st, width, size_px, s, ratio):
     total = sum(x[3] for x in rows)
     widest = max(fm.horizontalAdvance(t) for t, _, fm, _ in rows)
     pad = math.ceil(h * (.3 + st.outline / 100 + core.SOFT * 2)) + 2
-    image = QImage(max(1, math.ceil((widest + pad * 2) * ratio)), max(1, math.ceil((total + pad * 2) * ratio)),
-                   QImage.Format_ARGB32_Premultiplied)
-    image.setDevicePixelRatio(ratio)
-    image.fill(0)
-    p = QPainter(image)
-    p.setRenderHint(QPainter.Antialiasing)
     paths, y = [], pad
     for t, font, fm, lh in rows:
         path = QPainterPath()
         path.addText(QPointF(pad + (widest - fm.horizontalAdvance(t)) / 2, y + fm.ascent()), font, t)
         paths.append((path, lh))
         y += lh
+    return paths, st, pad, widest, total, h, ratio
+
+
+def paint_text(paths, st, pad, widest, total, h, ratio):
+    """윤곽선에 테두리와 색을 입힌다. 오래 걸리지만 글꼴을 쓰지 않아 다른 스레드에서 불러도 된다."""
+    image = QImage(max(1, math.ceil((widest + pad * 2) * ratio)), max(1, math.ceil((total + pad * 2) * ratio)),
+                   QImage.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(0)
+    p = QPainter(image)
+    p.setRenderHint(QPainter.Antialiasing)
     if st.box:
         e = h * .22
         p.fillRect(QRectF(pad - e, pad - e, widest + e * 2, total + e * 2), QColor(0, 0, 0, 153))
@@ -230,9 +240,8 @@ class VideoView(QWidget):
         r, s = self.video_rect()
         key, got = self.prepared(text, r, s)
         if got is None:
-            style, args = replace(self.style_), (r.width(), self.size_px, s, self.devicePixelRatioF())
-            self.drawing = threading.Thread(
-                target=lambda: self.remember(key, render_text(text, style, *args)), daemon=True)
+            shape = shape_text(text, replace(self.style_), r.width(), self.size_px, s, self.devicePixelRatioF())
+            self.drawing = threading.Thread(target=lambda: self.remember(key, paint_text(*shape)), daemon=True)
             self.drawing.start()
 
     def draw_text(self, p, r, s):
