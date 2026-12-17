@@ -113,6 +113,7 @@ class Window(QMainWindow):
         self.whisper = (None, None, None)   # (모델 이름, 장치, 모델)
         self.designs, self.fast = {}, True
         self.project = self.last_saved = self.recent_video = None
+        self.has_saved_cues = False
         self.style_ = core.Style(font=ui.default_font())
         self.dark = True
         self.load_settings()
@@ -238,6 +239,7 @@ class Window(QMainWindow):
 
         def go(_=None):
             self.autosave()
+            core.shutdown()
             updater.restart()
             os._exit(0)
         if not self.update_info["full"]:
@@ -755,8 +757,11 @@ class Window(QMainWindow):
 
     def autosave(self):
         """바뀐 것이 있으면 저장한다. 2초마다, 그리고 창을 닫거나 다른 영상을 열기 직전에 부른다."""
-        if not self.video or not self.cues or self.line.press:
+        if not self.video or self.line.press:
             return
+        if not self.cues:  # 만들기 전의 가사도 저장한다. 단, 자막이 든 저장본을 덮어쓰지는 않는다
+            if not self.t_lyrics.toPlainText().strip() or self.has_saved_cues:
+                return
         cues = [[round(float(c.start), 3), round(float(c.end), 3), c.text, c.review] for c in self.cues]
         lyrics = self.t_lyrics.toPlainText()
         if (cues, lyrics) == self.last_saved:
@@ -768,6 +773,7 @@ class Window(QMainWindow):
             self.l_saved.setText(f"자동 저장 실패: {e.strerror or e}")
             return
         self.last_saved = (cues, lyrics)
+        self.has_saved_cues = bool(cues)
         self.l_saved.setText(time.strftime("자동 저장됨 %H:%M:%S"))
 
     def project_data(self, video, cues, lyrics, pos, voice):
@@ -796,7 +802,8 @@ class Window(QMainWindow):
         self.b_recent.setVisible(d is not None and not self.video)
         if d:
             self.recent_video = d["video"]
-            self.b_recent.setToolTip(f"{Path(d['video']).name}, 자막 {len(d['cues'])}줄")
+            self.b_recent.setToolTip(f"{Path(d['video']).name}, "
+                                     + (f"자막 {len(d['cues'])}줄" if d["cues"] else "가사만 저장됨"))
 
     def open_recent(self):
         self.open_video(self.recent_video, restore=True)
@@ -808,7 +815,10 @@ class Window(QMainWindow):
                 self.line.voice = np.frombuffer(base64.b64decode(d["voice"]), np.uint8).astype(np.float32) / 255
             except ValueError:
                 pass
-        for c in d["cues"]:
+        if not d["cues"]:
+            self.set_status("붙여 넣었던 가사를 불러왔습니다.", 0)
+            return
+        for c in d["cues"] if updater.number(d["version"]) < (1, 8, 2) else ():
             c.text = "\n".join(core.merge_same(c.text.split("\n")))
         self.set_cues(d["cues"])
         self.show_editor()
@@ -823,6 +833,7 @@ class Window(QMainWindow):
         if not path:
             return
         self.autosave()
+        had_cues = bool(self.video and self.cues)
         try:
             project = core.project_path(AUTOSAVE, path)
             size = core.video_size(path)
@@ -842,20 +853,25 @@ class Window(QMainWindow):
         self.player.pause()
         if tall != was_tall:
             self.set_style(margin=18 if tall else 7)  # 세로 영상은 앱 버튼을 피해 위로
+        if had_cues:  # 앞 영상의 가사가 새 영상에 섞이지 않게 비운다(앞 작업은 저장되어 있다)
+            self.t_lyrics.clear()
         self.set_cues([])
         self.load_waveform()
         self.pages.setCurrentIndex(0)
         self.update_buttons()
         self.set_status("가사를 붙여 넣고 '자막 만들기'를 누르세요.", 0)
         saved = core.load_project(project)
+        self.has_saved_cues = bool(saved and saved["cues"])
         if saved and not restore:
             when = time.strftime("%m월 %d일 %H:%M", time.localtime(saved["time"]))
             restore = QMessageBox.question(
-                self, "이어서 편집", f"이 영상에서 편집하던 자막 {len(saved['cues'])}줄이 있습니다. ({when})\n"
+                self, "이어서 편집", ("이 영상에 쓰던 가사가 있습니다." if not saved["cues"] else
+                                        f"이 영상에서 편집하던 자막 {len(saved['cues'])}줄이 있습니다.") + f" ({when})\n"
                 "이어서 편집할까요?") == QMessageBox.Yes
             if not restore:  # 새로 시작해도 예전 작업은 한 벌 남겨 둔다
                 try:
                     os.replace(project, project.with_suffix(".bak"))
+                    self.has_saved_cues = False
                 except OSError:
                     pass
         if saved and restore:
@@ -1691,7 +1707,9 @@ class Window(QMainWindow):
         if self.busy and QMessageBox.question(self, "종료", "작업 중입니다. 그만두고 닫을까요?") != QMessageBox.Yes:
             e.ignore()
         else:
+            self.cancel = True
             self.autosave()
+            core.shutdown()
             e.accept()
             os._exit(0)
 
@@ -1791,6 +1809,7 @@ def main():
     w.show()
     QTimer.singleShot(3000, updater.started_ok)
     QTimer.singleShot(1000, w.check_update)
+    threading.Thread(target=core.clean_leftovers, daemon=True).start()
     try:
         import pyi_splash
         pyi_splash.close()

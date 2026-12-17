@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,15 +43,70 @@ SR = 44100
 TIMED = ["-af", "aresample=async=1:first_pts=0"]
 
 
-def ffmpeg(args, data=None, cwd=None, timeout=None):
+_running, _folders, _partial = set(), set(), set()  # 앱을 닫을 때 정리할 것들
+TEMP_PREFIX = "live_subtitle_"
+
+
+@contextmanager
+def work_folder():
+    """작업용 임시 폴더."""
+    with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX, ignore_cleanup_errors=True) as tmp:
+        _folders.add(tmp)
+        try:
+            yield Path(tmp)
+        finally:
+            _folders.discard(tmp)
+
+
+@contextmanager
+def start_ffmpeg(args, **io):
     from imageio_ffmpeg import get_ffmpeg_exe
-    io = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
-    p = subprocess.run([get_ffmpeg_exe(), "-y", "-v", "error", *map(str, args)],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, timeout=timeout,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **io)
+    p = subprocess.Popen([get_ffmpeg_exe(), "-y", "-v", "error", *map(str, args)],
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **io)
+    _running.add(p)
+    try:
+        yield p
+    finally:
+        if p.poll() is None:  # 취소되었거나 오류가 난 경우
+            p.kill()
+            p.wait()
+        _running.discard(p)
+
+
+def shutdown():
+    """앱을 닫기 직전에 부른다. 돌고 있는 변환을 멈추고 임시 파일과 쓰다 만 영상을 지운다."""
+    for p in list(_running):
+        try:
+            p.kill()
+            p.wait(5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for f in list(_partial):
+        try:
+            Path(f).unlink(missing_ok=True)
+        except OSError:
+            pass
+    for d in list(_folders):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def clean_leftovers():
+    """지난번에 강제로 꺼져서 남은 임시 폴더를 지운다. 다른 창이 쓰는 중일 수 있어 하루 지난 것만."""
+    for d in Path(tempfile.gettempdir()).glob(TEMP_PREFIX + "*"):
+        try:
+            if d.is_dir() and time.time() - d.stat().st_mtime > 86400:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def ffmpeg(args, data=None, cwd=None, timeout=None):
+    with start_ffmpeg(args, stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd) as p:
+        out, err = p.communicate(data, timeout=timeout)
     if p.returncode:
-        raise AppError("영상 처리 실패:\n" + p.stderr.decode("utf-8", "replace")[-800:])
-    return p.stdout
+        raise AppError("영상 처리 실패:\n" + err.decode("utf-8", "replace")[-800:])
+    return out
 
 
 def lyric_language(originals, chosen):
@@ -79,8 +136,8 @@ def extract_vocals(video, progress, start=None, end=None, model=None):
     if not has_audio(video):
         raise AppError("이 영상에는 소리가 없습니다.")
     part = [] if start is None else ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}"]
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        src, dst = Path(tmp) / "a.raw", Path(tmp) / "v.raw"
+    with work_folder() as tmp:
+        src, dst = tmp / "a.raw", tmp / "v.raw"
         ffmpeg([*part, "-i", video, "-map", "0:a:0", *TIMED, "-f", "s16le", "-ac", 2, "-ar", SR, src])
         if src.stat().st_size < SR * 4 * 0.5:
             raise AppError("영상에 소리가 없거나 너무 짧습니다.")
@@ -932,39 +989,42 @@ def free_path(path):
 
 
 def encode(video, cues, out, style, progress, codec):
-    from imageio_ffmpeg import get_ffmpeg_exe
     video, out = Path(video).resolve(), Path(out).resolve()
     if out == video:
         raise AppError("원본 영상에는 덮어쓸 수 없습니다. 다른 이름으로 저장하세요.")
     total = duration(video) or 1
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    # 다 만든 뒤에 이름을 바꾼다. 취소하거나 실패해도 같은 이름의 예전 영상이 그대로 남는다
+    part = out.with_name(out.stem + ".part.mp4")
+    with work_folder() as tmp:
         # 필터의 경로 이스케이프 문제를 피하려고 임시 폴더 안에서 실행
-        write_ass(cues, Path(tmp) / "s.ass", video_size(video), style)
-        (Path(tmp) / "fonts").mkdir()
+        write_ass(cues, tmp / "s.ass", video_size(video), style)
+        (tmp / "fonts").mkdir()
         if style.font in FONTS:
-            shutil.copy(FONT_DIR / FONTS[style.font], Path(tmp) / "fonts")
-        with open(Path(tmp) / "err.txt", "w+b") as err:
-            p = subprocess.Popen(
-                [get_ffmpeg_exe(), "-y", "-v", "error", "-progress", "pipe:1", "-i", str(video),
-                 "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,ass=s.ass:fontsdir=fonts", "-map", "0:v:0", "-map", "0:a?", *codec,
-                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "320k",
-                 "-movflags", "+faststart", str(out)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, cwd=tmp,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            shutil.copy(FONT_DIR / FONTS[style.font], tmp / "fonts")
+        _partial.add(part)
+        try:
+            with open(tmp / "err.txt", "w+b") as err:
+                with start_ffmpeg(
+                        ["-progress", "pipe:1", "-i", video,
+                         "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,ass=s.ass:fontsdir=fonts",
+                         "-map", "0:v:0", "-map", "0:a?", *codec, "-pix_fmt", "yuv420p",
+                         "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", part],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, cwd=tmp) as p:
+                    with p.stdout:
+                        for line in p.stdout:
+                            if m := re.match(rb"out_time_us=(\d+)", line):
+                                progress(min(1.0, int(m[1]) / 1e6 / total))
+                    code = p.wait()
+                if code:
+                    err.seek(0)
+                    raise AppError("영상 저장 실패:\n" + err.read().decode("utf-8", "replace")[-800:])
+            os.replace(part, out)
+        finally:
             try:
-                for line in p.stdout:
-                    if m := re.match(rb"out_time_us=(\d+)", line):
-                        progress(min(1.0, int(m[1]) / 1e6 / total))
-                code = p.wait()
-                p.stdout.close()
-            except BaseException:  # 취소
-                p.kill()
-                p.wait()
-                out.unlink(missing_ok=True)
-                raise
-            if code:
-                err.seek(0)
-                raise AppError("영상 저장 실패:\n" + err.read().decode("utf-8", "replace")[-800:])
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _partial.discard(part)
 
 
 # ---------------------------------------------------------------- 자동 저장
@@ -992,9 +1052,10 @@ def load_project(path):
     try:
         d = json.loads(Path(path).read_text(encoding="utf-8"))
         cues = [Cue(float(s), float(e), str(t), str(r)) for s, e, t, r in d["cues"]]
-        if not cues or any(c.end <= c.start for c in cues):
+        lyrics = str(d.get("lyrics", ""))
+        if not (cues or lyrics.strip()) or any(c.end <= c.start for c in cues):
             return None
-        return {"cues": cues, "lyrics": str(d.get("lyrics", "")), "video": str(d.get("video", "")),
+        return {"cues": cues, "lyrics": lyrics, "version": str(d.get("version", "0")), "video": str(d.get("video", "")),
                 "pos": float(d.get("pos", 0)), "voice": str(d.get("voice", "")), "time": float(d.get("time", 0))}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
