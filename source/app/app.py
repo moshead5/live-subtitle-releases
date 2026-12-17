@@ -1,5 +1,6 @@
 """라이브 자막 메이커: 라이브 영상 + 가사 -> 싱크 맞춘 자막 영상."""
 import os
+import re
 import sys
 
 if sys.stdout is None:  # 창 전용 exe에는 콘솔이 없어 출력하는 라이브러리가 죽는다
@@ -54,6 +55,23 @@ PRESETS = {
 SETTINGS = gpu.ROOT / "settings.json"
 AUTOSAVE = gpu.ROOT / "autosave"
 KEEP_PROJECTS = 50
+
+
+def friendly(e):
+    """자주 나는 오류를 알아볼 수 있는 말로 바꾼다. 모르는 오류면 None."""
+    names = " ".join(t.__name__ for t in type(e).__mro__) + " " + str(e)
+    if re.search("ConnectError|ProxyError|ConnectTimeout|ReadTimeout|URLError|LocalEntryNotFound|getaddrinfo|"
+                 "ConnectionError|NetworkError|OfflineMode", names):
+        return "인터넷에서 AI 모델을 받지 못했습니다.\n인터넷 연결과 방화벽을 확인한 뒤 다시 시도하세요. 한 번 받은 뒤에는 인터넷이 없어도 됩니다."
+    if isinstance(e, MemoryError) or "not enough memory" in names or "bad allocation" in names:
+        return "메모리가 부족합니다. 다른 프로그램을 닫거나 정확도를 낮춰서 다시 시도하세요."
+    if "No space left" in names or getattr(e, "errno", None) == 28:
+        return "디스크 공간이 부족합니다."
+    if isinstance(e, PermissionError) or "Permission denied" in names:
+        return "파일을 쓸 수 없습니다. 다른 프로그램에서 열려 있는지, 저장할 수 있는 폴더인지 확인하세요."
+    if isinstance(e, FileNotFoundError) or "No such file or directory" in names:
+        return "파일이나 폴더를 찾을 수 없습니다. 옮기거나 지우지 않았는지 확인하세요."
+    return None
 
 
 class Cancelled(Exception):
@@ -360,10 +378,12 @@ class Window(QMainWindow):
         right.addWidget(self.table, 1)
         self.t_cue = QPlainTextEdit()
         self.t_cue.setPlaceholderText("선택한 자막의 내용. Enter로 줄을 나눌 수 있습니다.")
-        self.t_cue.setFixedHeight(84)
+        self.t_cue.setMinimumHeight(46)
+        self.t_cue.setMaximumHeight(84)
         self.t_cue.textChanged.connect(self.on_cue_text)
         self.editing = None  # 되돌리기 기록을 이미 남긴 자막
-        right.addWidget(self.t_cue)
+        right.addWidget(self.t_cue, 0)
+        self.table.setMinimumHeight(150)
 
         tap = QHBoxLayout()
         self.b_tap = self.button("지금 시작 (T)", self.tap, "재생 중 줄이 시작될 때 누르세요. 다음 줄로 자동으로 넘어갑니다.", "primary")
@@ -659,11 +679,12 @@ class Window(QMainWindow):
             except Cancelled:
                 self.finished.emit(None, None, "")
             except core.AppError as e:
-                self.finished.emit(None, None, str(e))
+                self.finished.emit(None, None, friendly(e) or str(e))
             except Exception as e:
                 log = Path(tempfile.gettempdir()) / "live_subtitle_error.log"
                 log.write_text(traceback.format_exc(), encoding="utf-8")
-                self.finished.emit(None, None, f"{type(e).__name__}: {str(e)[:500]}\n\n자세한 기록: {log}")
+                why = friendly(e) or f"{type(e).__name__}: {str(e)[:500]}"
+                self.finished.emit(None, None, f"{why}\n\n자세한 기록: {log}")
         threading.Thread(target=target, daemon=True).start()
 
     def report(self, text, percent=None):
@@ -933,11 +954,8 @@ class Window(QMainWindow):
         """(작업 스레드) 목소리만 뽑는다."""
         if use_gpu and not gpu.installed():
             gpu.install(lambda p: self.report(f"GPU 가속 파일 내려받는 중 {p:.0%}", p * 100))
-        self.report("소리 추출 중")
-        audio = core.load_audio(video, start, end)
-        self.report("보컬 분리 준비 중 (처음 한 번은 AI 모델을 내려받습니다)")
-        return core.to_16k(core.separate_vocals(
-            audio, lambda p: self.report(f"보컬 분리 중 {p:.0%}", p * 50)))
+        self.report("소리 추출과 보컬 분리 준비 중 (처음 한 번은 AI 모델을 내려받습니다)")
+        return core.extract_vocals(video, lambda p: self.report(f"보컬 분리 중 {p:.0%}", p * 50), start, end)
 
     def produce(self, video, lines, lang, model, use_gpu, everything):
         """(작업 스레드) 영상 하나의 자막을 만든다: (자막들, 쓴 장치, 목소리)."""
@@ -1202,7 +1220,7 @@ class Window(QMainWindow):
                 except Exception as e:  # 한 곡이 실패해도 나머지는 계속한다
                     if not isinstance(e, core.AppError):
                         gpu.log(traceback.format_exc())
-                    self.job_state.emit(i, f"실패: {str(e)[:200] or type(e).__name__}", False)
+                    self.job_state.emit(i, f"실패: {friendly(e) or str(e)[:200] or type(e).__name__}", False)
             return good
 
         def done(good):
@@ -1605,7 +1623,7 @@ class Window(QMainWindow):
             try:
                 core.write_srt(self.cues, Path(path))
             except OSError as e:
-                QMessageBox.critical(self, "저장 실패", str(e))
+                QMessageBox.critical(self, "저장 실패", friendly(e) or str(e))
                 return
             self.set_status(f"저장했습니다: {path}", 100)
 
@@ -1699,11 +1717,10 @@ def selftest(report):
             v, o = Path(tmp) / "영상 원본.mp4", Path(tmp) / "영상 결과.mp4"
             core.ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=640x360:d=6", "-f", "lavfi", "-i", "sine=d=6",
                          "-shortest", v])
-            audio = core.load_audio(v)
             net = HTDemucs(["drums", "bass", "other", "vocals"], channels=8, bottom_channels=0,
                            t_layers=1, t_heads=2)
-            mono = core.to_16k(core.separate_vocals(audio, lambda p: None, net))
-            lines.append(f"separate ok {audio.shape} -> {mono.shape}")
+            mono = core.extract_vocals(v, lambda p: None, model=net)
+            lines.append(f"separate ok {mono.shape}")
             lines.append(f"japanese ok {''.join(c for c, _ in core.units('弱い光'))}")
             lines.append(f"features ok {FeatureExtractor()(mono).shape}")
             seen = []

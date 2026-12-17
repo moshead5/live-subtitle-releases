@@ -36,6 +36,8 @@ class Cue:
 # ---------------------------------------------------------------- 음성 처리
 
 SR = 44100
+# 소리가 늦게 시작하거나 중간에 끊긴 녹화 파일도, 빈 곳을 무음으로 채워 영상 시간과 맞춘다
+TIMED = ["-af", "aresample=async=1:first_pts=0"]
 
 
 def ffmpeg(args, data=None, cwd=None, timeout=None):
@@ -68,27 +70,30 @@ def has_audio(video):
         return bool(f.streams.audio)
 
 
-def load_audio(video, start=None, end=None):
-    """소리를 읽는다. start, end(초)를 주면 그 구간만."""
+def extract_vocals(video, progress, start=None, end=None, model=None):
+    """영상에서 목소리만 뽑아 16kHz로 돌려준다. start, end(초)를 주면 그 구간만.
+
+    한 시간이 넘는 영상도 되도록, 소리는 메모리가 아니라 임시 파일에 두고 1분씩 처리한다.
+    """
     if not has_audio(video):
         raise AppError("이 영상에는 소리가 없습니다.")
     part = [] if start is None else ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}"]
-    raw = ffmpeg([*part, "-i", video, "-map", "0:a:0", "-f", "f32le", "-ac", 2, "-ar", SR, "-"])
-    audio = np.frombuffer(raw, np.float32).reshape(-1, 2).T
-    if audio.shape[1] < SR:
-        raise AppError("영상에 소리가 없거나 너무 짧습니다.")
-    return audio
-
-
-def to_16k(audio):
-    raw = ffmpeg(["-f", "f32le", "-ac", 1, "-ar", SR, "-i", "-",
-                  "-f", "f32le", "-ac", 1, "-ar", 16000, "-"],
-                 data=audio.mean(0, dtype=np.float32).tobytes())
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        src, dst = Path(tmp) / "a.raw", Path(tmp) / "v.raw"
+        ffmpeg([*part, "-i", video, "-map", "0:a:0", *TIMED, "-f", "s16le", "-ac", 2, "-ar", SR, src])
+        if src.stat().st_size < SR * 4 * 0.5:
+            raise AppError("영상에 소리가 없거나 너무 짧습니다.")
+        audio = np.memmap(src, np.int16, "r").reshape(-1, 2)
+        with open(dst, "wb") as f:
+            for piece in separate_vocals(audio, progress, model):
+                f.write((np.clip(piece.mean(0), -1, 1) * 32767).astype(np.int16).tobytes())
+        del audio  # Windows는 열려 있는 파일을 지울 수 없다
+        raw = ffmpeg(["-f", "s16le", "-ac", 1, "-ar", SR, "-i", dst, "-f", "f32le", "-ac", 1, "-ar", 16000, "-"])
     return np.frombuffer(raw, np.float32)
 
 
 def separate_vocals(audio, progress, model=None):
-    """반주와 관객 소리를 줄이고 보컬만 남긴다. 긴 영상도 되도록 1분씩 처리한다."""
+    """반주와 관객 소리를 줄이고 보컬만 남긴다. audio: (길이, 2) int16. 1분씩 차례로 내놓는다."""
     import torch
     from demucs.apply import apply_model
     if model is None:
@@ -96,19 +101,17 @@ def separate_vocals(audio, progress, model=None):
         model = get_model("htdemucs")
     model.eval()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    n, size, ctx = audio.shape[1], 60 * SR, 4 * SR
-    out = np.zeros_like(audio)
-    scale = float(audio.std()) + 1e-8
+    n, size, ctx = len(audio), 60 * SR, 4 * SR
+    scale = float(np.std(audio[::max(1, n // 2_000_000)].astype(np.float32))) + 1e-3
     k = model.sources.index("vocals")
     for s in range(0, n, size):
         lo, hi = max(0, s - ctx), min(n, s + size + ctx)
         with torch.no_grad():
-            x = torch.from_numpy(audio[:, lo:hi] / scale)[None]
+            x = torch.from_numpy(audio[lo:hi].T.astype(np.float32) / scale)[None]
             y = apply_model(model, x, device=device, split=True, overlap=0.1)[0, k]
         e = min(n, s + size)
-        out[:, s:e] = y[:, s - lo:e - lo].cpu().numpy() * scale
         progress(e / n)
-    return out
+        yield y[:, s - lo:e - lo].cpu().numpy() * (scale / 32768)
 
 
 def load_whisper(name, device="cpu", compute="int8"):
@@ -715,7 +718,7 @@ def trim_first_word(cues, words, vocals):
 
 def load_peaks(video):
     """타임라인 파형용: 10ms마다의 최댓값(0~1)."""
-    raw = ffmpeg(["-i", video, "-map", "0:a:0", "-f", "s16le", "-ac", 1, "-ar", 8000, "-"])
+    raw = ffmpeg(["-i", video, "-map", "0:a:0", *TIMED, "-f", "s16le", "-ac", 1, "-ar", 8000, "-"])
     return peaks(np.frombuffer(raw, np.int16).astype(np.float32) / 32768, 8000)
 
 
@@ -764,15 +767,19 @@ def read_srt(path):
     for block in re.split(r"\n\s*\n", read_text(path).strip()):
         m = re.search(ts + r"\s*-->\s*" + ts + r"[^\n]*\n(.*)", block, re.S)
         if m:
-            g = list(map(int, m.groups()[:8]))
-            s, e = (a * 3600 + b * 60 + c + d / 1000 for a, b, c, d in (g[:4], g[4:]))
-            cues.append(Cue(s, e, m[9].strip()))
+            g = m.groups()
+            s, e = (int(a) * 3600 + int(b) * 60 + int(c) + int(d[:3].ljust(3, "0")) / 1000
+                    for a, b, c, d in (g[:4], g[4:8]))
+            text = re.sub(r"</?(i|b|u|font)\b[^>]*>|\{\\[^}]*\}", "", m[9], flags=re.I).strip()
+            if text and e > s:
+                cues.append(Cue(s, e, text))
     return cues
 
 
 def read_text(path):
     data = Path(path).read_bytes()
-    for enc in ("utf-8-sig", "cp949"):  # 메모장 ANSI 저장 파일 대응
+    encodings = ("utf-16",) if data[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8-sig", "cp949")
+    for enc in encodings:  # 메모장의 여러 저장 방식 대응
         try:
             return data.decode(enc).replace("\r\n", "\n")
         except UnicodeDecodeError:
