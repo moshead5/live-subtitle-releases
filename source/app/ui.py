@@ -217,6 +217,8 @@ class Timeline(QWidget):
     dragged = Signal(int, str, float)     # 줄 번호, move/start/end, 새 시각
     drag_done = Signal()
     view_changed = Signal()
+    scrub_started = Signal()
+    scrub_done = Signal(float)
 
     HEAD, RULER, AUDIO, SUBS = 52, 24, 64, 58
     EDGE = 7
@@ -234,6 +236,7 @@ class Timeline(QWidget):
         self.press = None
         self.active = False
         self.snap_x = None
+        self.follow = True  # 재생 위치를 따라 화면을 넘길지. 직접 움직이면 꺼진다
 
     # ---- 좌표
 
@@ -251,6 +254,19 @@ class Timeline(QWidget):
 
     def t(self, x):
         return self.left + (x - self.HEAD) / self.px()
+
+    def scroll_to(self, left):
+        """사람이 직접 움직인 경우. 재생 중이라도 보던 자리를 지킨다."""
+        self.follow = False
+        self.set_left(left)
+
+    def follow_play(self):
+        """재생 위치가 화면 밖으로 나가면 다음 쪽으로 넘긴다."""
+        shown = self.left <= self.pos <= self.left + self.span() / self.px()
+        if shown:
+            self.follow = True  # 보던 자리로 재생 위치가 들어오면 다시 따라간다
+        elif self.follow:
+            self.set_left(self.pos - self.span() / self.px() * 0.05)
 
     def set_left(self, left):
         self.left = max(0.0, min(left, self.total - self.span() / self.px()))
@@ -285,7 +301,7 @@ class Timeline(QWidget):
         if e.modifiers() & Qt.ControlModifier:
             self.zoom(1.25 ** (d / 120), max(self.HEAD, e.position().x()))
         else:
-            self.set_left(self.left - d / 120 * 60 / self.px())
+            self.scroll_to(self.left - d / 120 * 60 / self.px())
         e.accept()
 
     # ---- 그리기
@@ -382,7 +398,9 @@ class Timeline(QWidget):
         i, part = self.hit(e.position())
         if i < 0:
             self.press = ("seek",)
-            self.seek.emit(max(0.0, min(self.total, self.t(e.position().x()))))
+            self.follow = True
+            self.scrub_started.emit()
+            self.scrub(e.position().x())
             return
         self.picked.emit(i, bool(e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)))
         q = self.cues[i]
@@ -395,7 +413,7 @@ class Timeline(QWidget):
             self.setCursor({"move": Qt.OpenHandCursor, "": Qt.ArrowCursor}.get(part, Qt.SizeHorCursor))
             return
         if self.press[0] == "seek":
-            self.seek.emit(max(0.0, min(self.total, self.t(x))))
+            self.scrub(x)
             return
         part, i, x0, start, end = self.press
         if not self.active:
@@ -413,7 +431,17 @@ class Timeline(QWidget):
                 t, self.snap_x = near, self.x(near)
         self.dragged.emit(i, part, max(0.0, t))
 
+    def scrub(self, x):
+        x = max(self.HEAD, min(self.width(), x))
+        self.pos = max(0.0, min(self.total, self.t(x)))
+        self.seek.emit(self.pos)
+        self.update()
+
     def mouseReleaseEvent(self, _):
+        if self.press and self.press[0] == "seek":
+            self.press = None
+            self.scrub_done.emit(self.pos)
+            return
         moved, self.press, self.active, self.snap_x = self.active, None, False, None
         if moved:
             self.drag_done.emit()

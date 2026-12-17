@@ -90,19 +90,59 @@ def load_whisper(name, device="cpu", compute="int8"):
     return WhisperModel(name, device=device, compute_type=compute)
 
 
-def transcribe(model, audio16k, lang, progress):
-    total = len(audio16k) / 16000
-    segments, _ = model.transcribe(
-        audio16k, language=lang, word_timestamps=True, beam_size=5,
-        condition_on_previous_text=False,      # 같은 구절을 무한 반복하는 오류 방지
-        hallucination_silence_threshold=2.0,   # 간주에서 없는 가사를 만드는 오류 방지
-    )
-    out = []
-    for s in segments:
-        ws = [Word(w.word, w.start, w.end) for w in s.words or []]
-        out.append(ws)
-        progress(min(1.0, s.end / total))
-    return out
+def chunks(env, longest=28.0, shortest=14.0):
+    """노래를 30초보다 짧게, 되도록 조용한 곳에서 나눈다. [(시작, 끝)] (초)"""
+    out, at, n = [], 0, len(env)
+    quiet = np.convolve(env, np.ones(25) / 25, "same")
+    while n - at > longest / HOP:
+        lo, hi = at + int(shortest / HOP), at + int(longest / HOP)
+        cut = lo + int(quiet[lo:hi].argmin())
+        out.append((at * HOP, cut * HOP))
+        at = cut
+    return out + [(at * HOP, n * HOP)]
+
+
+def transcribe(model, audio, lang, lines, progress):
+    """노래를 구간별로 듣고 (단어들, 언어)를 돌려준다. 다음에 나올 가사를 힌트로 주어 놓치거나 잘못 듣는 것을 줄인다."""
+    env = loudness(audio)
+    floor = float(np.percentile(env, 10))
+    level = float(np.percentile(env, 90))
+    if lang is None:
+        lang = model.detect_language(audio, language_detection_segments=4)[0]
+    sizes = [len(model.hf_tokenizer.encode(" " + s, add_special_tokens=False).ids) for s in lines]
+    groups = [[s] for s in lines]
+    words, at = [], 0
+    parts = chunks(env)
+
+    def listen(clip, hint):
+        segments, _ = model.transcribe(
+            clip, language=lang, word_timestamps=True, beam_size=5, hotwords=hint,
+            condition_on_previous_text=False)  # 같은 구절을 무한 반복하는 오류 방지
+        return [Word(w.word, w.start, w.end) for s in segments for w in s.words or []]
+
+    for a, b in parts:
+        clip = audio[int(a * 16000):int(b * 16000)]
+        near, room = [], 200  # Whisper가 힌트로 받을 수 있는 길이는 223토큰
+        for k in range(max(0, at - 2), len(lines)):
+            room -= sizes[k]
+            if room < 0:
+                break
+            near.append(lines[k])
+        got = listen(clip, " ".join(near) or None)
+        if near and sum(len(units(w.text)) for w in got) > 14 * (b - a):
+            got = listen(clip, None)  # 듣지 않고 힌트를 그대로 베껴 쓴 경우
+        kept = []
+        for w in got:
+            w.start, w.end = w.start + a, w.end + a
+            i, j = int(w.start / HOP), int(w.end / HOP) + 1
+            if env[i:j].size and env[i:j].max() > floor + 0.1 * (level - floor):  # 조용한 곳의 헛것 제거
+                kept.append(w)
+        words += kept
+        found = [c.line for c in cues_from_lyrics(kept, groups, fill=False) if not c.review]
+        if found:
+            at = found[-1] + 1
+        progress(b / parts[-1][1])
+    return words, lang
 
 
 JA = re.compile("[\u3040-\u30ff\u3400-\u9fff々]")
@@ -120,13 +160,26 @@ def lyric_groups(text, size=0):
         return [lines[i:i + size] for i in range(0, len(lines), size)]
     if not re.search("[\u3040-\u30ff]", text):
         return [[s] for s in lines]
+    # 세 줄(두 줄)씩 잘 맞아떨어지면 그대로 나눈다: 원문에는 한글이 없고 번역에는 있다
+    for n in (3, 2):
+        if len(lines) % n == 0:
+            cut = [lines[i:i + n] for i in range(0, len(lines), n)]
+            if all(not KO.search(g[0]) and KO.search(g[-1]) for g in cut):
+                return cut
     out = []
     for s in lines:
-        if KO.search(s) and out and len(out[-1]) < 3 and not KO.search(out[-1][0]):
-            out[-1].append(s)
+        g = out[-1] if out else None
+        # 영어 가사는 발음 줄도 영어로 똑같이 적는 일이 많다
+        same = g and len(g) == 1 and plain(s) == plain(g[0]) and not KO.search(s)
+        if g and len(g) < 3 and not KO.search(g[0]) and (same or KO.search(s)):
+            g.append(s)
         else:
             out.append([s])
     return out
+
+
+def plain(s):
+    return "".join(c for c in unicodedata.normalize("NFKC", s).lower() if c.isalnum())
 
 
 def line_scales(text, style):
@@ -139,12 +192,12 @@ def line_scales(text, style):
 
 
 def lyric_lines(text):
-    """빈 줄과 [Verse 1] 같은 구간 표시는 제외한다."""
+    """빈 줄, [Verse 1] 같은 구간 표시, 블로그에서 딸려 온 출처 표시는 제외한다."""
+    text = re.sub("[\u200b-\u200f\u2060\ufeff]", "", text).replace("\u00a0", " ")
     return [s.strip() for s in text.splitlines()
-            if any(c.isalnum() for c in s) and not re.fullmatch(r"\s*\[.*\]\s*", s)]
+            if any(c.isalnum() for c in s) and not re.fullmatch(r"\s*\[.*\]\s*", s)
+            and not re.match(r"\s*(\[출처\]|출처\s*[:：]|https?://)", s)]
 
-
-# ---------------------------------------------------------------- 가사 정렬
 
 _tokenizer = None
 
@@ -201,7 +254,7 @@ def kana_base(c):
     return dict(zip("ァィゥェォッャュョヮ", "アイウエオツヤユヨワ")).get(c, c)
 
 
-INS, DEL, JUMP_LINE, JUMP_MID = 0.7, 0.5, 3.0, 5.0
+INS, DEL, JUMP_LINE, JUMP_MID, JUMP_BACK = 0.7, 0.5, 3.0, 5.0, 5.0
 
 
 def align_path(heard, lyric, line_start):
@@ -225,8 +278,11 @@ def align_path(heard, lyric, line_start):
             cand = np.stack([np.full(N, np.inf), np.full(N, INS), sub])
         else:
             diag = np.concatenate([[np.inf], prev[:-1]])
-            best[t] = prev.argmin()
-            cand = np.stack([diag + sub, prev + INS, prev.min() + jump + sub])
+            # 앞으로 건너뛰기는 그대로, 뒤로 돌아가기(반복)는 벌점을 더한다
+            k = int(prev.argmin())
+            best[t] = k
+            back = np.where(np.arange(N) <= k, JUMP_BACK, 0.0)
+            cand = np.stack([diag + sub, prev + INS, prev[k] + jump + back + sub])
         op[t] = cand.argmin(0)
         e = cand.min(0)
         shifted = e - ramp
@@ -286,7 +342,7 @@ def heard_units(words):
     return heard, times
 
 
-def cues_from_lyrics(words, groups_of_lines):
+def cues_from_lyrics(words, groups_of_lines, fill=True):
     """묶음의 첫 줄(원문)로 싱크를 맞추고, 자막에는 묶음 전체를 넣는다."""
     lines = [g[0] for g in groups_of_lines]
     full = ["\n".join(g) for g in groups_of_lines]
@@ -335,8 +391,13 @@ def cues_from_lyrics(words, groups_of_lines):
         if text != line.strip():
             cue.review = "줄 중간에서 잘림"
         cue.line = g["line"]
+        cue.size = len(units(line))
+        cue.hits = len(good)
         cues.append(cue)
+    cues = drop_echoes(cues)
 
+    if not fill:
+        return cues
     # 인식이 놓친 한두 줄은, 시간이 충분히 비어 있으면 채우고 확인 표시
     filled = []
     for c in cues:
@@ -352,6 +413,161 @@ def cues_from_lyrics(words, groups_of_lines):
                     filled.append(n)
         filled.append(c)
     return filled
+
+
+def drop_echoes(cues):
+    """한 줄이 둘로 쪼개진 것은 합치고, 노래라기엔 너무 짧은 헛반복은 버린다."""
+    out = []
+    for c in cues:
+        p = out[-1] if out else None
+        if p and p.line == c.line and c.start - p.end < 1.5 and p.hits + c.hits <= 1.3 * c.size:
+            p.end, p.hits, p.review = c.end, p.hits + c.hits, ""
+            continue
+        if c.end - c.start < 0.05 * c.size:
+            continue
+        if c.hits < 0.5 * c.size and any(q.line == c.line for q in out):
+            continue
+        out.append(c)
+    return out
+
+
+def restore_order(cues, groups):
+    """가사에 같은 줄이 여러 번 있으면(후렴), 전체 순서가 가장 잘 이어지는 쪽으로 정한다."""
+    same = {}
+    for i, g in enumerate(groups):
+        same.setdefault(plain(g[0]), []).append(i)
+    best = []  # (점수, 자막 번호, 가사 줄, 앞 항목)
+    for k, c in enumerate(cues):
+        for line in same[plain(groups[c.line][0])]:
+            top, via = 0.0, -1
+            for j, (score, k0, line0, _) in enumerate(best):
+                if k0 < k and line0 < line:
+                    v = score + (0.1 if line == line0 + 1 else 0) - 0.002 * (line - line0)
+                    if v > top:
+                        top, via = v, j
+            best.append((top + 1, k, line, via))
+    j = max(range(len(best)), key=lambda i: best[i][0])
+    chain = set()
+    while j >= 0:
+        _, k, line, j = best[j]
+        chain.add(k)
+        c = cues[k]
+        if line != c.line:
+            c.line = line
+            if len(groups[line]) > 1:
+                c.text = "\n".join(groups[line])
+    # 순서에서 벗어난 줄은, 두 줄 이상 이어지거나 바로 옆줄의 반복일 때만 진짜 반복으로 본다
+    keep = []
+    for k, c in enumerate(cues):
+        near = [i for i in (k - 1, k + 1) if 0 <= i < len(cues)]
+        if k in chain or any(cues[i].line == c.line or (i not in chain and cues[i].line - c.line == i - k)
+                             for i in near):
+            keep.append(c)
+    cues[:] = keep
+
+
+def make_cues(words, groups, vocals, everything=True, model=None, lang=None):
+    """인식 결과와 가사로 자막을 만든다. everything이면 가사의 모든 줄이 한 번 이상 들어간다."""
+    cues = trim_first_word(cues_from_lyrics(words, groups, fill=False), words)
+    if not cues:
+        return []
+    restore_order(cues, groups)
+    if everything:
+        fill_missing(cues, groups, vocals, model, lang)
+    return polish(snap_starts(cues, vocals))
+
+
+def force_align(model, audio, lang, texts, a, b):
+    """a~b초에서 texts가 차례로 불린다고 보고 각 줄의 (시작, 끝)을 찾는다. 실패하면 None."""
+    if not 0.5 < b - a < 29.5:
+        return None
+    from faster_whisper.audio import pad_or_trim
+    from faster_whisper.tokenizer import Tokenizer
+    clip = audio[int(a * 16000):int(b * 16000)]
+    feats = model.feature_extractor(clip)
+    enc = model.encode(pad_or_trim(feats, model.feature_extractor.nb_max_frames))
+    tok = Tokenizer(model.hf_tokenizer, model.model.is_multilingual, task="transcribe", language=lang)
+    pieces = [tok.encode(" " + t) for t in texts]
+    if sum(map(len, pieces)) > 400:
+        return None
+    ws = model.find_alignment(tok, [sum(pieces, [])], enc, feats.shape[-1])[0]
+    out, k, seen = [], 0, 0
+    for p in pieces:
+        seen += len(p)
+        mine, count = [], sum(len(w["tokens"]) for w in ws[:k])
+        while k < len(ws) and count < seen:
+            mine.append(ws[k])
+            count += len(ws[k]["tokens"])
+            k += 1
+        mine = [w for w in mine if w["word"].strip()]
+        if not mine:
+            return None
+        out.append((a + float(mine[0]["start"]), a + float(mine[-1]["end"])))
+    return out
+
+
+def fill_missing(cues, groups, vocals, model=None, lang=None):
+    """가사에 있는데 자막에 없는 줄을 모두 제자리에 넣는다."""
+    have = {c.line for c in cues}
+    runs = []
+    for i in range(len(groups)):
+        if i not in have:
+            if runs and runs[-1][-1] == i - 1:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+    env = loudness(vocals)
+    total = len(env) * HOP
+    floor = float(np.percentile(env, 10))
+    loud = env > floor + 0.2 * (float(np.percentile(env, 90)) - floor)
+    size = [max(1, len(units(g[0]))) for g in groups]
+
+    def voiced(a, b):
+        return float(loud[int(a / HOP):int(b / HOP)].sum()) * HOP
+
+    for run in runs:
+        # 앞줄과 뒷줄이 이어지는 자리를 찾는다. 반복 구간이 있으면 목소리가 가장 많이 비어 있는 곳
+        spots = []
+        for k in range(len(cues) + 1):
+            p = cues[k - 1] if k else None
+            n = cues[k] if k < len(cues) else None
+            if (p is None or p.line < run[0]) and (n is None or n.line > run[-1]):
+                near = (p is not None and p.line == run[0] - 1) + (n is not None and n.line == run[-1] + 1)
+                spots.append((near, voiced(p.end if p else 0, n.start if n else total), -k))
+        k = -max(spots)[2] if spots else len(cues)
+        p, n = cues[k - 1] if k else None, cues[k] if k < len(cues) else None
+        a, b = p.end if p else 0.0, n.start if n else total
+        if b - a < 0.4 * len(run) and p:  # 자리가 없으면 앞줄과 시간을 나눈다
+            a = p.start + (b - p.start) * size[p.line] / (size[p.line] + sum(size[i] for i in run))
+            p.end = a
+        texts = [groups[i][0] for i in run]
+        need = sum(size[i] for i in run) * 0.12
+        # 앞뒤가 긴 빈 구간이면 목소리가 나오는 부분으로 좁힌다
+        on = np.flatnonzero(loud[int(a / HOP):int(b / HOP)])
+        if len(on) * HOP > need * 0.5:
+            a, b = a + max(0, on[0] * HOP - 0.1), min(b, a + on[-1] * HOP + 0.2)
+        spans = None
+        if model is not None and voiced(a, b) > need * 0.5:
+            try:
+                spans = force_align(model, vocals, lang, texts, a, b)
+            except (RuntimeError, ValueError, IndexError):
+                spans = None
+        if spans is None:  # 목소리가 나오는 시간을 글자 수에 비례해 나눈다
+            clock = np.cumsum(loud[int(a / HOP):int(b / HOP)].astype(float) + 0.02)
+            marks = np.cumsum([0] + [size[i] for i in run]) / sum(size[i] for i in run) * clock[-1] if len(clock) else [0]
+            at = [a + float(np.searchsorted(clock, m)) * HOP for m in marks] if len(clock) else [a] * (len(run) + 1)
+            spans = list(zip(at, at[1:]))
+        new, low = [], a
+        for j, (i, (s, e)) in enumerate(zip(run, spans)):
+            s = min(max(s, low), max(low, b - 0.2 * (len(run) - j)))
+            c = Cue(s, max(s + 0.1, min(e, b)), "\n".join(groups[i]), "인식 안 됨, 위치 추정")
+            c.line = i
+            new.append(c)
+            low = s + 0.2
+        for x, y in zip(new, new[1:]):
+            x.end = min(x.end, y.start)
+        cues[k:k] = new
+    return cues
 
 
 def cues_from_speech(segments, max_chars=22, max_gap=0.8):
@@ -416,9 +632,23 @@ def snap_starts(cues, vocals):
             # 앞줄의 끝소리에 걸쳐 있으면, 곧바로 나오는 쉼이 끝난 뒤가 진짜 시작이다
             gap = first_run(~loud[a:min(b, a + 35)], 4)
             if gap is not None:
-                k = first_run(loud[a + gap:min(b, a + 80)], 6)
+                k = first_run(loud[a + gap:min(b, a + 250)], 6)
                 if k:
                     c.start = (a + gap + k) * HOP
+    return cues
+
+
+def trim_first_word(cues, words):
+    """첫 단어가 다른 단어보다 유난히 길면 앞의 쉼을 먹은 것이므로 제 길이로 줄인다."""
+    for c in cues:
+        ws = [(w, len(units(w.text))) for w in words if c.start - 0.02 <= w.start < c.end]
+        ws = [(w, n) for w, n in ws if n]
+        if len(ws) < 3:
+            continue
+        one = float(np.median([(w.end - w.start) / n for w, n in ws[1:]]))
+        w, n = ws[0]
+        if w.end - w.start > one * n * 1.6 + 0.15:
+            c.start = w.end - one * n
     return cues
 
 
@@ -436,6 +666,9 @@ def peaks(mono, rate):
 
 def polish(cues):
     """짧은 공백은 이어 붙이고, 겹침을 없앤다."""
+    cues.sort(key=lambda c: c.start)
+    for c, n in zip(cues, cues[1:]):
+        n.start = max(n.start, c.start + 0.2)
     for c, n in zip(cues, cues[1:] + [None]):
         want = max(c.end + 0.3, c.start + 0.8)
         if n:

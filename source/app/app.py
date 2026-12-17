@@ -13,6 +13,7 @@ import torch  # noqa: F401, I001
 import json
 import tempfile
 import threading
+import time
 import traceback
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -108,6 +109,9 @@ class Window(QMainWindow):
         self.player.durationChanged.connect(self.on_duration)
         self.player.playbackStateChanged.connect(self.on_state)
         self.player.errorOccurred.connect(lambda *_: self.player_error())
+        self.target, self.target_until, self.resume = None, 0.0, False
+        self.scrub_timer = QTimer(self, interval=80, singleShot=True)
+        self.scrub_timer.timeout.connect(self.scrub_step)
         self.timer = QTimer(self, interval=33)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
@@ -240,6 +244,11 @@ class Window(QMainWindow):
             grid.addWidget(label(name), i, 0)
             grid.addWidget(box, i, 1)
         self.c_model.setCurrentIndex(1)
+        self.k_all = QCheckBox("가사의 모든 줄 넣기")
+        self.k_all.setChecked(True)
+        self.k_all.setToolTip("인식하지 못한 줄도 위치를 추정해 넣고 노란색으로 표시합니다.\n"
+                              "절을 잘라 낸 편집 영상이면 끄세요. 들리는 줄만 넣습니다.")
+        grid.addWidget(self.k_all, 4, 0, 1, 2)
         self.c_format.currentIndexChanged.connect(lambda _: self.describe_lyrics())
         grid.setColumnStretch(1, 1)
         left.addLayout(grid)
@@ -406,7 +415,9 @@ class Window(QMainWindow):
                                 ("전체 보기", self.line.zoom_fit, "")):
             row.addWidget(self.button(text, slot, tip))
         col.addLayout(row)
-        self.line.seek.connect(self.seek)
+        self.line.seek.connect(self.scrub)
+        self.line.scrub_started.connect(self.on_scrub_start)
+        self.line.scrub_done.connect(self.on_scrub_done)
         self.line.picked.connect(self.on_pick)
         self.line.opened.connect(self.on_open_cue)
         self.line.drag_started.connect(self.on_drag_start)
@@ -416,7 +427,7 @@ class Window(QMainWindow):
         self.before_drag = []
         self.h_bar = QScrollBar(Qt.Horizontal)
         self.h_bar.setObjectName("time")
-        self.h_bar.valueChanged.connect(lambda v: self.line.set_left(v / 100))
+        self.h_bar.valueChanged.connect(lambda v: self.line.scroll_to(v / 100))
         col.addWidget(self.line)
         col.addWidget(self.h_bar)
         return panel(col)
@@ -719,6 +730,7 @@ class Window(QMainWindow):
         if lang == "ko" and sum(bool(core.JA.search(g[0])) for g in lines) > len(lines) / 2:
             lang = "ja"
             self.c_lang.setCurrentText("일본어")
+        everything = self.k_all.isChecked()
         use_gpu, note = DEVICES[self.c_device.currentText()], ""
         if use_gpu and not gpu.available():
             use_gpu, note = False, " (NVIDIA GPU를 찾지 못함)"
@@ -738,9 +750,9 @@ class Window(QMainWindow):
                 audio, lambda p: self.report(f"보컬 분리 중 {p:.0%}", p * 50))
             vocals = core.to_16k(vocals)
             self.report("음성 인식 준비 중 (처음 한 번은 최대 3GB를 내려받아 오래 걸립니다)")
-            segs, used = self.recognize(vocals, lang, model, use_gpu)
-            cues = core.cues_from_lyrics([w for s in segs for w in s], lines)
-            cues = core.polish(core.snap_starts(cues, vocals))
+            (words, lang_used), used, whisper = self.recognize(vocals, lang, model, use_gpu, [g[0] for g in lines])
+            self.report("가사와 맞추는 중", 99)
+            cues = core.make_cues(words, lines, vocals, everything, whisper, lang_used)
             if not cues:
                 raise core.AppError("노래에서 이 가사를 찾지 못했습니다.\n가사와 언어 설정이 맞는지 확인하세요.")
             return cues, used, core.peaks(vocals, 16000)
@@ -759,7 +771,7 @@ class Window(QMainWindow):
                             + f"  [인식: {used}{note}]", 100)
         self.start(work, done)
 
-    def recognize(self, vocals, lang, model, use_gpu):
+    def recognize(self, vocals, lang, model, use_gpu, lines):
         """GPU로 시도하고, 안 되면 CPU로 처음부터 다시 한다."""
         def progress(where):
             return lambda p: self.report(f"노래 듣고 가사 맞추는 중 ({where}) {p:.0%}", 50 + p * 50)
@@ -770,24 +782,57 @@ class Window(QMainWindow):
                 if compute:
                     gpu.load_dlls()
                     whisper = core.load_whisper(model, "cuda", compute)
-                    segs = core.transcribe(whisper, vocals, lang, progress("GPU"))
+                    words = core.transcribe(whisper, vocals, lang, lines, progress("GPU"))
                     gpu.remember(model, compute)
-                    return segs, "GPU"
+                    return words, "GPU", whisper
             except (RuntimeError, OSError, ValueError):  # 메모리 부족, DLL 문제 등
                 gpu.log(traceback.format_exc())
             used = "GPU 실행에 실패해 CPU 사용"
             self.report("GPU를 쓸 수 없어 CPU로 바꾸는 중")
         whisper = core.load_whisper(model)
-        return core.transcribe(whisper, vocals, lang, progress("CPU")), used
+        return core.transcribe(whisper, vocals, lang, lines, progress("CPU")), used, whisper
 
     # ------------------------------------------------ 재생
 
     def now(self):
-        return self.player.position() / 1000
+        """현재 위치. 이동 직후에는 플레이어가 잠깐 옛 위치를 알려 주므로 목표 위치를 쓴다."""
+        t = self.player.position() / 1000
+        if self.target is not None:
+            if abs(t - self.target) > 0.35 and time.monotonic() < self.target_until:
+                return self.target
+            if not self.line.press:
+                self.target = None
+            else:
+                return self.target
+        return t
 
     def seek(self, t):
-        self.player.setPosition(round(max(0, t) * 1000))
+        self.target = max(0.0, t)
+        self.target_until = time.monotonic() + 1.0
+        self.line.follow = True
+        self.player.setPosition(round(self.target * 1000))
         self.tick()
+
+    def on_scrub_start(self):
+        """재생 중에 끌면 잠시 멈췄다가 놓은 자리에서 이어서 재생한다."""
+        self.resume = self.playing()
+        self.player.pause()
+
+    def scrub(self, t):
+        self.target, self.target_until = t, time.monotonic() + 1.0
+        if not self.scrub_timer.isActive():  # 이동 요청이 쌓여 화면이 뒤늦게 튀지 않게 간격을 둔다
+            self.scrub_timer.start()
+        self.tick()
+
+    def scrub_step(self):
+        if self.target is not None:
+            self.player.setPosition(round(self.target * 1000))
+
+    def on_scrub_done(self, t):
+        self.scrub_timer.stop()
+        self.seek(t)
+        if self.resume:
+            self.player.play()
 
     def playing(self):
         return self.player.playbackState() == QMediaPlayer.PlayingState
@@ -832,8 +877,8 @@ class Window(QMainWindow):
         if t != self.line.pos:
             self.line.pos = t
             self.l_time.setText(f"{fmt(t)} / {fmt(self.line.total)}")
-            if self.player.playbackState() == QMediaPlayer.PlayingState and not self.line.press:
-                self.line.reveal(t)
+            if self.playing() and not self.line.press:
+                self.line.follow_play()
         self.line.update()
 
     # ------------------------------------------------ 자막 편집
