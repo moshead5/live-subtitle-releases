@@ -1,4 +1,5 @@
 """가사 자막 생성 핵심 로직: 보컬 분리 -> 음성 인식 -> 가사 정렬 -> 자막 입히기."""
+import difflib
 import hashlib
 import json
 import os
@@ -178,7 +179,21 @@ JA = re.compile("[\u3040-\u30ff\u3400-\u9fff々]")
 KO = re.compile("[가-힣]")
 
 
+def merge_same(lines):
+    """발음이 원문과 같은 줄(주로 영어)은 한 번만 남긴다. 'Gotta/Gootta' 같은 오타도 같은 것으로 본다."""
+    if len(lines) < 2 or KO.search(lines[1]):
+        return lines
+    a, b = plain(lines[0]), plain(lines[1])
+    same = a == b or difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.9
+    return [lines[0], *lines[2:]] if a and same else lines
+
+
 def lyric_groups(text, size=0):
+    """가사를 자막 단위로 묶고, 똑같이 겹치는 발음 줄은 뺀다."""
+    return [merge_same(g) for g in raw_groups(text, size)]
+
+
+def raw_groups(text, size=0):
     """가사를 자막 단위로 묶는다: [[원문, 발음, 번역], ...]. size=0이면 자동.
 
     자동: 일본어가 있는 가사는 한글이 없는 줄을 원문으로 보고, 뒤따르는 한글 줄을

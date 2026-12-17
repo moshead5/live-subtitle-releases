@@ -808,6 +808,8 @@ class Window(QMainWindow):
                 self.line.voice = np.frombuffer(base64.b64decode(d["voice"]), np.uint8).astype(np.float32) / 255
             except ValueError:
                 pass
+        for c in d["cues"]:
+            c.text = "\n".join(core.merge_same(c.text.split("\n")))
         self.set_cues(d["cues"])
         self.show_editor()
         self.seek(d["pos"])
@@ -906,6 +908,8 @@ class Window(QMainWindow):
         except (core.AppError, OSError) as e:
             QMessageBox.critical(self, "오류", str(e))
             return
+        for c in cues:
+            c.text = "\n".join(core.merge_same(c.text.split("\n")))
         if not cues:
             QMessageBox.critical(self, "오류", "이 파일에서 자막을 찾지 못했습니다.")
             return
@@ -1543,12 +1547,15 @@ class Window(QMainWindow):
 
     def describe_lyrics(self):
         """가사가 어떻게 묶였는지 바로 보여 준다."""
-        groups = core.lyric_groups(self.t_lyrics.toPlainText(), FORMATS[self.c_format.currentText()])
+        groups = core.raw_groups(self.t_lyrics.toPlainText(), FORMATS[self.c_format.currentText()])
         size = max((len(g) for g in groups), default=0)
         odd = [g for g in groups if len(g) != size]
         text = f"자막 {len(groups)}개" + (f", {size}줄씩 묶음" if size > 1 else "") if groups else ""
         if odd:
             text += f". 줄 수가 다른 묶음 {len(odd)}개 (첫 번째: {odd[0][0][:24]})"
+        same = sum(len(core.merge_same(g)) < len(g) for g in groups)
+        if same:
+            text += f". 발음이 원문과 같은 {same}개는 한 번만 표시"
         self.l_groups.setText(text)
         self.update_buttons()
 
