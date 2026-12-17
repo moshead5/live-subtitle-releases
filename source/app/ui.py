@@ -1,11 +1,13 @@
 """화면 부품: 테마, 영상 미리보기, 타임라인."""
 import math
 import sys
+import threading
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QLineEdit, QWidget
 
 import core
@@ -95,6 +97,64 @@ def make_font(style, height):
     return f
 
 
+def render_text(text, st, width, size_px, s, ratio):
+    """자막을 투명한 그림으로 그린다: (그림, 여백, 글자 너비, 글자 높이). 다른 스레드에서 불러도 된다."""
+    h = core.font_px(size_px, st) * s
+    rows = []
+    for raw, k in zip(text.split("\n"), core.line_scales(text, st)):
+        font = make_font(st, h * k)
+        fm = QFontMetricsF(font)
+        rows += [(t, font, fm, h * k) for t in wrap(raw, fm, width * .86)]
+    total = sum(x[3] for x in rows)
+    widest = max(fm.horizontalAdvance(t) for t, _, fm, _ in rows)
+    pad = math.ceil(h * (.3 + st.outline / 100 + core.SOFT * 2)) + 2
+    image = QImage(max(1, math.ceil((widest + pad * 2) * ratio)), max(1, math.ceil((total + pad * 2) * ratio)),
+                   QImage.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(0)
+    p = QPainter(image)
+    p.setRenderHint(QPainter.Antialiasing)
+    paths, y = [], pad
+    for t, font, fm, lh in rows:
+        path = QPainterPath()
+        path.addText(QPointF(pad + (widest - fm.horizontalAdvance(t)) / 2, y + fm.ascent()), font, t)
+        paths.append((path, lh))
+        y += lh
+    if st.box:
+        e = h * .22
+        p.fillRect(QRectF(pad - e, pad - e, widest + e * 2, total + e * 2), QColor(0, 0, 0, 153))
+    for path, lh in paths:
+        o = lh * st.outline / 100
+        if o and not st.box:
+            p.save()
+            p.translate(h * .03, h * .03)
+            stroke(p, path, QColor(0, 0, 0, 120), o, lh, st.soft)
+            p.restore()
+        if o:
+            stroke(p, path, QColor(st.outline_color), o, lh, st.soft)
+    for path, _ in paths:
+        p.fillPath(path, QColor(st.color))
+    p.end()
+    return image, pad, widest, total
+
+
+def stroke(p, path, color, o, lh, soft):
+    """테두리. 번짐은 점점 좁고 진한 선을 겹쳐 흉내 낸다."""
+    if not soft:
+        p.strokePath(path, QPen(color, o * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        return
+    sigma, n, done = lh * core.SOFT, 9, 0.0
+    for i in range(n):
+        d = 1.8 - 3.6 * i / (n - 1)  # 가장자리에서의 거리(표준편차 단위)
+        want = 0.5 * (1 - math.erf(d / math.sqrt(2)))
+        layer = QColor(color)
+        layer.setAlphaF(color.alphaF() * (want - done) / (1 - done))
+        done = want
+        width = 2 * (o + d * sigma)
+        if width > 0:
+            p.strokePath(path, QPen(layer, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+
+
 class VideoView(QWidget):
     """영상 위에 저장될 모습 그대로 자막을 그린다. 자막을 끌면 높이가 바뀐다."""
     margin_changed = Signal(int)
@@ -111,6 +171,9 @@ class VideoView(QWidget):
         self.message = ""
         self.text_rect = QRectF()
         self.drag = None
+        self.cache = {}              # 그려 둔 자막. 테두리 그리기가 무거워 한 번만 그린다
+        self.cache_lock = threading.Lock()
+        self.drawing = None
         self.setMouseTracking(True)
 
     def set_frame(self, frame):
@@ -137,58 +200,50 @@ class VideoView(QWidget):
             p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self.message)
         self.draw_text(p, r, s)
 
+    def look(self, text, r, s):
+        """같은 모습으로 그려지는 자막인지 구별하는 값. 높이(margin)는 그림이 아니라 위치라서 뺀다."""
+        st = self.style_
+        return (text, round(r.width()), round(s, 4), self.devicePixelRatioF(), st.font, st.size, st.bold, st.color,
+                st.outline_color, st.outline, st.box, st.soft, st.orig, st.pron)
+
+    def prepared(self, text, r, s):
+        key = self.look(text, r, s)
+        with self.cache_lock:
+            got = self.cache.pop(key, None)
+            if got is not None:
+                self.cache[key] = got  # 최근에 쓴 것을 뒤로
+        return key, got
+
+    def remember(self, key, made):
+        with self.cache_lock:
+            self.cache[key] = made
+            while len(self.cache) > 12:
+                del self.cache[next(iter(self.cache))]
+
+    def prepare(self, text):
+        """다음에 나올 자막을 미리 뒤에서 그려 두어, 자막이 바뀌는 순간에도 멈칫하지 않게 한다."""
+        if not text or (self.drawing and self.drawing.is_alive()):
+            return
+        r, s = self.video_rect()
+        key, got = self.prepared(text, r, s)
+        if got is None:
+            style, args = replace(self.style_), (r.width(), self.size_px, s, self.devicePixelRatioF())
+            self.drawing = threading.Thread(
+                target=lambda: self.remember(key, render_text(text, style, *args)), daemon=True)
+            self.drawing.start()
+
     def draw_text(self, p, r, s):
         self.text_rect = QRectF()
         if not self.text:
             return
-        st = self.style_
-        h = core.font_px(self.size_px, st) * s
-        rows = []
-        for raw, k in zip(self.text.split("\n"), core.line_scales(self.text, st)):
-            font = make_font(st, h * k)
-            fm = QFontMetricsF(font)
-            rows += [(t, font, fm, h * k) for t in wrap(raw, fm, r.width() * .86)]
-        total = sum(x[3] for x in rows)
-        top = y = r.bottom() - r.height() * st.margin / 100 - total
-        paths, widest = [], 0
-        for t, font, fm, lh in rows:
-            w = fm.horizontalAdvance(t)
-            widest = max(widest, w)
-            path = QPainterPath()
-            path.addText(QPointF(r.center().x() - w / 2, y + fm.ascent()), font, t)
-            paths.append((path, lh))
-            y += lh
-        self.text_rect = QRectF(r.center().x() - widest / 2, top, widest, total)
-        if st.box:
-            pad = h * .22
-            p.fillRect(self.text_rect.adjusted(-pad, -pad, pad, pad), QColor(0, 0, 0, 153))
-        for path, lh in paths:
-            o = lh * st.outline / 100
-            if o and not st.box:
-                p.save()
-                p.translate(h * .03, h * .03)
-                self.stroke(p, path, QColor(0, 0, 0, 120), o, lh)
-                p.restore()
-            if o:
-                self.stroke(p, path, QColor(st.outline_color), o, lh)
-        for path, _ in paths:
-            p.fillPath(path, QColor(st.color))
-
-    def stroke(self, p, path, color, o, lh):
-        """테두리. 번짐은 점점 좁고 진한 선을 겹쳐 흉내 낸다."""
-        if not self.style_.soft:
-            p.strokePath(path, QPen(color, o * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            return
-        sigma, n, done = lh * core.SOFT, 9, 0.0
-        for i in range(n):
-            d = 1.8 - 3.6 * i / (n - 1)  # 가장자리에서의 거리(표준편차 단위)
-            want = 0.5 * (1 - math.erf(d / math.sqrt(2)))
-            layer = QColor(color)
-            layer.setAlphaF(color.alphaF() * (want - done) / (1 - done))
-            done = want
-            width = 2 * (o + d * sigma)
-            if width > 0:
-                p.strokePath(path, QPen(layer, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        key, got = self.prepared(self.text, r, s)
+        if got is None:
+            got = render_text(self.text, replace(self.style_), r.width(), self.size_px, s, self.devicePixelRatioF())
+            self.remember(key, got)
+        image, pad, w, h = got
+        top = r.bottom() - r.height() * self.style_.margin / 100 - h
+        self.text_rect = QRectF(r.center().x() - w / 2, top, w, h)
+        p.drawImage(QPointF(self.text_rect.x() - pad, top - pad), image)
 
     def mousePressEvent(self, e):
         if self.text_rect.adjusted(-8, -8, 8, 8).contains(e.position()):

@@ -41,6 +41,7 @@ from version import VERSION
 
 MODELS = {"빠름 (정확도 낮음)": "small", "보통 (추천)": "large-v3-turbo", "정확 (느림)": "large-v3"}
 FORMATS = {"자동": 0, "한 줄씩": 1, "2줄 묶음 (원문+번역)": 2, "3줄 묶음 (원문+발음+번역)": 3}
+TIMING = "small"  # 시간 확인용으로 함께 쓰는 모델
 LANGS = {"한국어": "ko", "영어": "en", "일본어": "ja", "자동": None}
 DEVICES = {"GPU 우선 (NVIDIA)": True, "CPU만": False}
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v")
@@ -110,7 +111,7 @@ class Window(QMainWindow):
         self.busy = self.cancel = self.filling = False
         self.prefix = self.gpu_note = ""
         self.vocals = None                  # 이번에 뽑아 둔 목소리(16kHz). 다시 맞추기에 쓴다
-        self.whisper = (None, None, None)   # (모델 이름, 장치, 모델)
+        self.whisper = {}                   # {(모델 이름, 장치): 모델}
         self.designs, self.fast = {}, True
         self.project = self.last_saved = self.recent_video = None
         self.has_saved_cues = False
@@ -980,41 +981,72 @@ class Window(QMainWindow):
     def produce(self, video, lines, lang, model, use_gpu, everything):
         """(작업 스레드) 영상 하나의 자막을 만든다: (자막들, 쓴 장치, 목소리)."""
         vocals = self.get_vocals(video, use_gpu)
-        self.report("음성 인식 준비 중 (처음 한 번은 최대 3GB를 내려받아 오래 걸립니다)")
-        (words, lang_used), used, whisper = self.with_whisper(model, use_gpu, lambda m, where: core.transcribe(
-            m, vocals, lang, [g[0] for g in lines],
-            lambda p: self.report(f"노래 듣고 가사 맞추는 중 ({where}) {p:.0%}", 50 + p * 50)))
+        words, lang_used, used, whisper = self.listen(vocals, lang, [g[0] for g in lines], model, use_gpu)
         self.report("가사와 맞추는 중", 99)
         cues = core.make_cues(words, lines, vocals, everything, whisper, lang_used)
         if not cues:
             raise core.AppError("노래에서 이 가사를 찾지 못했습니다.\n가사와 언어 설정이 맞는지 확인하세요.")
         return cues, used, vocals
 
+    def listen(self, vocals, lang, originals, model, use_gpu):
+        """(작업 스레드) 고른 모델과 작은 모델이 각각 듣는다: (단어 목록들, 언어, 쓴 장치, 모델).
+
+        큰 모델은 글자를 잘 알아듣지만 시간이 1초 넘게 틀리기도 한다. 작은 모델의 시간과 서로 견주어 바로잡는다.
+        """
+        heard, names = [], [model] + ([TIMING] if model != TIMING else [])
+        for n, name in enumerate(names):
+            at, part = 50 + 48 * n / len(names), 48 / len(names)
+            what = "노래 듣고 가사 맞추는 중" if n == 0 else "시간을 한 번 더 확인하는 중"
+            self.report(f"{what}: 모델 준비 (처음 한 번은 내려받아 오래 걸립니다)")
+            try:
+                (words, lang), where_used, ready = self.with_whisper(name, use_gpu, lambda m, where: core.transcribe(
+                    m, vocals, lang, originals,
+                    lambda p: self.report(f"{what} ({where}) {p:.0%}", at + p * part)))
+            except Cancelled:
+                raise
+            except Exception:
+                if not heard:
+                    raise
+                gpu.log(traceback.format_exc())  # 확인용 모델이 없어도 결과는 낸다
+                break
+            heard.append(words)
+            if n == 0:
+                used = where_used
+            whisper = ready
+        return heard, lang, used, whisper
+
     def with_whisper(self, model, use_gpu, job):
         """job(모델, 장치 이름)을 GPU로 시도하고, 안 되면 CPU로 처음부터 다시 한다. 모델은 다음에도 쓰게 둔다."""
         used = "CPU"
         if use_gpu:
             try:
-                if self.whisper[:2] == (model, "GPU"):
-                    return job(self.whisper[2], "GPU"), "GPU", self.whisper[2]
+                if ready := self.whisper.get((model, "GPU")):
+                    return job(ready, "GPU"), "GPU", ready
                 compute = gpu.pick_compute(model)
                 if compute:
                     gpu.load_dlls()
-                    self.whisper = (None, None, None)
+                    self.forget(model)
                     whisper = core.load_whisper(model, "cuda", compute)
                     result = job(whisper, "GPU")
                     gpu.remember(model, compute)
-                    self.whisper = (model, "GPU", whisper)
+                    self.whisper[model, "GPU"] = whisper
                     return result, "GPU", whisper
             except (RuntimeError, OSError, ValueError):  # 메모리 부족, DLL 문제 등
                 gpu.log(traceback.format_exc())
-            self.whisper = (None, None, None)
+            self.whisper.clear()
             used = "GPU 실행에 실패해 CPU 사용"
             self.report("GPU를 쓸 수 없어 CPU로 바꾸는 중")
-        if self.whisper[:2] != (model, "CPU"):
-            self.whisper = (None, None, None)
-            self.whisper = (model, "CPU", core.load_whisper(model))
-        return job(self.whisper[2], "CPU"), used, self.whisper[2]
+        if (model, "CPU") not in self.whisper:
+            self.forget(model)
+            self.whisper[model, "CPU"] = core.load_whisper(model)
+        ready = self.whisper[model, "CPU"]
+        return job(ready, "CPU"), used, ready
+
+    def forget(self, model):
+        """메모리를 아끼려고, 지금 쓸 모델과 시간 확인용 모델만 남긴다."""
+        for key in list(self.whisper):
+            if key[0] not in (model, TIMING):
+                del self.whisper[key]
 
     def redo(self):
         """선택한 줄만 다시 듣고 맞춘다. 글자와 다른 줄은 그대로 둔다."""
@@ -1044,7 +1076,8 @@ class Window(QMainWindow):
             else:
                 clip = self.get_vocals(video, use_gpu, a, b)
             self.report("선택한 줄을 다시 듣는 중")
-            got = self.with_whisper(model, use_gpu, lambda m, _: core.realign(m, clip, lang, groups))[0]
+            words, lang_used, _, whisper = self.listen(clip, lang, [g[0] for g in groups], model, use_gpu)
+            got = core.realign(words, clip, groups, whisper, lang_used)
             return got[skip:skip + len(rows)]
 
         def done(new):
@@ -1330,6 +1363,9 @@ class Window(QMainWindow):
         if text != self.view.text:
             self.view.text = text
             self.view.update()
+        ahead = next((c.text for c in self.cues if c.start > t), "")
+        if ahead != text:
+            self.view.prepare(ahead)
         if cur != self.line.current:
             old, self.line.current = self.line.current, cur
             self.paint_row(old)
@@ -1586,7 +1622,7 @@ class Window(QMainWindow):
     def tap_end(self):
         """방금 시작을 찍었다면 다음 줄로 넘어가 있으므로, 지금 나오는 줄을 끝낸다."""
         t = self.now()
-        r = self.line.current if self.line.current >= 0 else self.row()
+        r = self.line.current if 0 <= self.line.current < len(self.cues) else self.row()
         if r < 0 or self.busy or t <= self.cues[r].start + 0.1:
             return
         self.snapshot()

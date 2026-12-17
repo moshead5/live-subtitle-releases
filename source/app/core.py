@@ -561,29 +561,189 @@ def restore_order(cues, groups):
     keep = []
     for k, c in enumerate(cues):
         near = [i for i in (k - 1, k + 1) if 0 <= i < len(cues)]
-        if k in chain or any(cues[i].line == c.line or (i not in chain and cues[i].line - c.line == i - k)
+        if k in chain or not c.review and any(cues[i].line == c.line or (i not in chain and cues[i].line - c.line == i - k)
                              for i in near):
             keep.append(c)
     cues[:] = keep
 
 
 def make_cues(words, groups, vocals, everything=True, model=None, lang=None):
-    """인식 결과와 가사로 자막을 만든다. everything이면 가사의 모든 줄이 한 번 이상 들어간다."""
-    cues = trim_first_word(cues_from_lyrics(words, groups, fill=False), words, vocals)
-    if not cues:
+    """인식 결과와 가사로 자막을 만든다. everything이면 가사의 모든 줄이 한 번 이상 들어간다.
+
+    words는 단어 목록 하나, 또는 여러 모델이 각각 들은 단어 목록들이다.
+    """
+    if words and isinstance(words[0], Word):
+        words = [words]
+    views = []
+    for heard in words:
+        cues = trim_first_word(cues_from_lyrics(heard, groups, fill=False), heard, vocals)
+        if cues:
+            restore_order(cues, groups)
+            views.append(snap_starts(cues, vocals))
+    if not views:
         return []
-    restore_order(cues, groups)
+    sizes = [max(1, len(units(g[0]))) for g in groups]
+    cues = join_halves(merge_views(views), sizes)
     if everything:
         fill_missing(cues, groups, vocals, model, lang)
-    return polish(snap_starts(cues, vocals))
+    cues.sort(key=lambda c: c.start)
+    fit_starts(cues, vocals, [sizes[c.line] for c in cues])
+    return fit_ends(cues, vocals)
 
 
-def realign(model, clip, lang, groups):
+def join_halves(cues, sizes):
+    """이웃한 두 자막이 같은 줄이면, 정말 두 번 부른 것인지 한 줄이 둘로 쪼개진 것인지 길이로 가린다."""
+    pace = float(np.median([(c.end - c.start) / sizes[c.line] for c in cues]))
+    out = []
+    for c in cues:
+        p = out[-1] if out else None
+        twice = p and getattr(p, "hits", 0) + getattr(c, "hits", 0) > 1.5 * sizes[c.line]  # 글자가 두 번 다 들렸다
+        if p and p.line == c.line and not twice and (
+                p.review or c.review or c.end - p.start < 1.8 * pace * sizes[c.line]):
+            p.end, p.review = max(p.end, c.end), ""
+        else:
+            out.append(c)
+    return out
+
+
+def merge_views(views):
+    """여러 모델이 들은 결과를 합친다. 뒤쪽 모델의 시간을 기준으로 하고, 빠진 줄은 서로 채운다."""
+    base = views[-1]
+    for other in views[-2::-1]:
+        mine = {}
+        for c in base:
+            mine.setdefault(c.line, c)
+        for c in other:
+            m = mine.get(c.line)
+            if m is None:
+                # 앞뒤 순서에 맞을 때만 받아들인다
+                before = max((x.start for x in base if x.line < c.line), default=-1.0)
+                after = min((x.start for x in base if x.line > c.line), default=float("inf"))
+                if before < c.start < after:
+                    base.append(c)
+                    mine[c.line] = c
+            elif abs(m.start - c.start) < 4:
+                m.alts = [*getattr(m, "alts", []), c.start]
+                if m.review and not c.review:
+                    m.start, m.end, m.review, m.alts = c.start, c.end, "", [m.start]
+        base.sort(key=lambda c: c.start)
+    return base
+
+
+def voice_curve(env):
+    """(목소리 크기 dB, 큰 소리 기준 dB). 아주 조용한 곳은 한 값으로 눌러 둔다."""
+    db = 20 * np.log10(env + 1e-6)
+    top = float(np.percentile(db, 90))
+    return np.maximum(db, top - 36), top
+
+
+def voice_onsets(db, top):
+    """목소리가 커지기 시작하는 지점들: [(초, 세기 0~1)]"""
+    n = len(db)
+    if n < 30:
+        return []
+    total = np.concatenate([[0.0], np.cumsum(db)])
+    i = np.arange(n)
+    j = np.minimum(i + 10, n)
+    after = (total[j] - total[i]) / (j - i)
+    padded = np.concatenate([np.full(12, top - 36), db])
+    before = np.lib.stride_tricks.sliding_window_view(padded, 12)[:n].min(1)  # 직전 0.12초 중 가장 조용한 곳
+    rise = np.where(after > top - 20, after - before, 0)
+    out, last = [], -10
+    for k in np.flatnonzero(rise > 4):
+        if rise[k] < rise[max(0, k - 8):k + 9].max() or k - last <= 6:
+            continue
+        last = k
+        edge = before[k] + 0.35 * (after[k] - before[k])
+        e = k
+        while e < n - 1 and db[e] < edge:
+            e += 1
+        out.append((e * HOP, min(1.0, (float(rise[k]) - 4) / 16)))
+    return out
+
+
+def fit_starts(cues, vocals, sizes):
+    """모든 줄의 시작을 목소리가 시작하는 지점에 한꺼번에 맞춘다.
+
+    음성 인식이 알려 주는 시간은 1초 넘게 틀리기도 한다. 그래서 (1) 인식된 시간과 가깝고 (2) 목소리가
+    뚜렷이 시작하며 (3) 줄 길이가 글자 수와 어울리는 조합을 노래 전체에서 찾는다.
+    """
+    db, top = voice_curve(loudness(vocals))
+    onsets = voice_onsets(db, top)
+    if not cues or not onsets:
+        return cues
+    times = np.array([t for t, _ in onsets])
+    power = np.array([p for _, p in onsets])
+    voiced = np.concatenate([[0.0], np.cumsum(db > top - 18)]) * HOP
+
+    def sung(a, b):
+        ia, ib = (min(len(voiced) - 1, max(0, int(t / HOP))) for t in (a, b))
+        return max(0.05, float(voiced[ib] - voiced[ia]))
+
+    rate = float(np.median([sung(a.start, b.start) / z for a, b, z in zip(cues, cues[1:], sizes)] or [0.2]))
+    options = []
+    for c in cues:
+        guesses = [float(c.start), *map(float, getattr(c, "alts", []))]
+        reach, soft = (4.0, 2.5) if c.review else (2.0, 1.0)
+        far = np.min([np.abs(times - g) + (0.15 if k else 0) for k, g in enumerate(guesses)], axis=0)
+        near = np.flatnonzero(far <= reach)
+        options.append([(float(times[j]), FIT_ONSET * float(power[j]) - float(far[j]) / soft) for j in near]
+                       + [(guesses[0], -0.2)])
+    best = [[(score, -1) for _, score in options[0]]]
+    for i in range(1, len(cues)):
+        row = []
+        for t, score in options[i]:
+            top_v, top_j = -1e9, 0
+            for j, ((u, _), (v, _)) in enumerate(zip(options[i - 1], best[-1])):
+                if t - u >= MIN_LEN:
+                    v -= FIT_LENGTH * abs(float(np.log(sung(u, t) / (rate * sizes[i - 1]))))
+                else:
+                    v -= 20  # 순서가 뒤집히는 조합은 다른 길이 없을 때만
+                if v > top_v:
+                    top_v, top_j = v, j
+            row.append((top_v + score, top_j))
+        best.append(row)
+    j = max(range(len(best[-1])), key=lambda k: best[-1][k][0])
+    for i in range(len(cues) - 1, -1, -1):
+        c, t = cues[i], options[i][j][0]
+        j = best[i][j][1]
+        if any(abs(g - t) > 1.0 for g in getattr(c, "alts", [])) and not c.review:
+            c.review = "시작 시간 확인"
+        c.start = max(0.0, t - 0.05)  # 자막은 0.12초에 걸쳐 나타나므로 조금 먼저 띄운다
+        c.end = max(c.end, c.start + MIN_LEN)
+    for a, b in zip(cues, cues[1:]):
+        b.start = max(b.start, a.start + MIN_LEN)
+        b.end = max(b.end, b.start + MIN_LEN)
+    return cues
+
+
+FIT_ONSET, FIT_LENGTH = 2.0, 1.5
+
+
+def fit_ends(cues, vocals):
+    """목소리가 끝날 때까지 자막을 둔다. 다음 줄이 곧 시작하면 거기까지 이어 붙인다."""
+    db, top = voice_curve(loudness(vocals))
+    quiet = np.convolve(db, np.ones(5) / 5, "same") < top - 19
+    for c, n in zip(cues, cues[1:] + [None]):
+        limit = n.start if n else len(db) * HOP
+        # 마지막 글자 근처부터 보고, 0.35초 넘게 조용해지는 곳을 줄의 끝으로 삼는다
+        a = int(max(c.start + MIN_LEN, min(c.end, limit) - 0.3) / HOP)
+        rest = first_run(quiet[a:min(len(quiet), int(limit / HOP) + 35)], 35)
+        voice_end = limit if rest is None else min(limit, (a + rest) * HOP)
+        if n is None and rest is None:
+            voice_end = min(limit, c.end + 5)
+        want = max(voice_end + 0.35, c.start + 0.8)
+        c.end = max(c.start + 0.05, want if n is None else n.start if n.start - voice_end < 1.2 else min(want, n.start))
+    return cues
+
+
+def realign(words, clip, groups, model=None, lang=None):
     """이 구간에서 groups가 차례로 한 번씩 불린다고 보고 다시 맞춘다. 줄마다 자막 하나를 돌려준다."""
-    words, lang = transcribe(model, clip, lang, [g[0] for g in groups], lambda p: None)
     cues = make_cues(words, groups, clip, True, model, lang)
     if not cues:
-        cues = polish(snap_starts(fill_missing([], groups, clip, model, lang), clip))
+        cues = fill_missing([], groups, clip, model, lang)
+        fit_starts(cues, clip, [max(1, len(units(g[0]))) for g in groups])
+        fit_ends(cues, clip)
     best = {}
     for c in cues:
         if c.line not in best or getattr(c, "hits", 0) > getattr(best[c.line], "hits", 0):
