@@ -1,9 +1,9 @@
 {
-  "version": "1.9.1",
+  "version": "1.9.2",
   "runtime": 1,
-  "file": "app-1.9.1.zip",
-  "notes": "실제 PC에서 시험하며 찾은 문제 수정: 한글 입력 상태에서 단축키, 다시 맞추기 끝 시간, 소리 크기 조절 추가, 저장 후 폴더 열기",
-  "sha256": "0935d1aaf694d2fdbe49d8fd80075a8ad467f14b2b4e1fdd827f7d6630ccd175",
+  "file": "app-1.9.2.zip",
+  "notes": "앱을 다시 켠 뒤 '다시 맞추기'를 하면 자막 끝이 늘어나던 문제 수정",
+  "sha256": "bd0cbabcffadf5c70ac6904a2b9751221d1bf851db2427d53c9573e887091597",
   "exe_url": "",
   "exe_sha256": ""
 }

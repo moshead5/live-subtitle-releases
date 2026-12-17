@@ -641,6 +641,16 @@ def voice_curve(env, top=None):
     return np.maximum(db, top - 36), top
 
 
+def song_level(clip, shape, a, b):
+    """a~b초 구간의 목소리(clip)와 노래 전체 파형(shape)으로, 노래 전체의 큰 소리 기준(dB)을 짐작한다."""
+    top = voice_curve(loudness(clip))[1]
+    if shape is None or not len(shape):
+        return top
+    part = shape[int(a / HOP):int(b / HOP)]
+    here = float(np.percentile(part, 90)) if len(part) else 0.0
+    return top + 20 * float(np.log10(float(np.percentile(shape, 90)) / here)) if here > 0.01 else top
+
+
 def voice_onsets(db, top):
     """목소리가 커지기 시작하는 지점들: [(초, 세기 0~1)]"""
     n = len(db)

@@ -1078,7 +1078,7 @@ class Window(QMainWindow):
         groups = [c.text.split("\n") for c in around]
         lang = core.lyric_language([g[0] for g in groups], LANGS[self.c_lang.currentText()])
         model, use_gpu, _ = self.options()
-        video, ready = self.video, self.vocals
+        video, ready, shape = self.video, self.vocals, self.line.voice
 
         def work():
             if ready is not None:
@@ -1087,7 +1087,10 @@ class Window(QMainWindow):
                 clip = self.get_vocals(video, use_gpu, a, b)
             self.report("선택한 줄을 다시 듣는 중")
             words, lang_used, _, whisper = self.listen(clip, lang, [g[0] for g in groups], model, use_gpu)
-            top = core.voice_curve(core.loudness(ready))[1] if ready is not None else None
+            if ready is not None:
+                top = core.voice_curve(core.loudness(ready))[1]
+            else:
+                top = core.song_level(clip, shape, a, b)
             got = core.realign(words, clip, groups, whisper, lang_used, top)
             return got[skip:skip + len(rows)]
 
