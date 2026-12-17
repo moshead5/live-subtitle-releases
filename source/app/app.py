@@ -727,9 +727,10 @@ class Window(QMainWindow):
             return
         video, lang = self.video, LANGS[self.c_lang.currentText()]
         model = MODELS[self.c_model.currentText()]
-        if lang == "ko" and sum(bool(core.JA.search(g[0])) for g in lines) > len(lines) / 2:
-            lang = "ja"
-            self.c_lang.setCurrentText("일본어")
+        right = core.lyric_language([g[0] for g in lines], lang)
+        if right != lang:
+            lang = right
+            self.c_lang.setCurrentText(next(k for k, v in LANGS.items() if v == lang))
         everything = self.k_all.isChecked()
         use_gpu, note = DEVICES[self.c_device.currentText()], ""
         if use_gpu and not gpu.available():
@@ -1309,7 +1310,13 @@ def selftest(report):
     Path(report).write_text("\n".join(lines), encoding="utf-8")
 
 
+def log_crash(kind, error, tb):
+    """화면 조작 중 생긴 예상 밖의 오류를 기록해 둔다. 창은 계속 쓸 수 있다."""
+    gpu.log("[앱 오류] v" + VERSION + "\n" + "".join(traceback.format_exception(kind, error, tb)))
+
+
 def main():
+    sys.excepthook = log_crash
     if len(sys.argv) == 4 and sys.argv[1] == "--gpuprobe":
         code = 1
         try:

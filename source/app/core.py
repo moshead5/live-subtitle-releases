@@ -46,7 +46,28 @@ def ffmpeg(args, data=None, cwd=None):
     return p.stdout
 
 
+def lyric_language(originals, chosen):
+    """가사의 글자를 보고 언어 설정이 명백히 틀렸으면 바로잡는다. (일본어 가사에 '한국어' 등)"""
+    ja = sum(bool(re.search("[\u3040-\u30ff]", s)) for s in originals)
+    ko = sum(bool(KO.search(s)) for s in originals)
+    if chosen in ("ko", "en") and ja > ko:
+        return "ja"
+    if chosen in ("ko", "ja") and not ja and not ko and originals and not any(JA.search(s) for s in originals):
+        return "en"
+    if chosen in ("ja", "en") and ko and not ja and ko * 2 > len(originals):
+        return "ko"
+    return chosen
+
+
+def has_audio(video):
+    import av
+    with av.open(str(video)) as f:
+        return bool(f.streams.audio)
+
+
 def load_audio(video):
+    if not has_audio(video):
+        raise AppError("이 영상에는 소리가 없습니다.")
     raw = ffmpeg(["-i", video, "-map", "0:a:0", "-f", "f32le", "-ac", 2, "-ar", SR, "-"])
     audio = np.frombuffer(raw, np.float32).reshape(-1, 2).T
     if audio.shape[1] < SR:
@@ -55,9 +76,9 @@ def load_audio(video):
 
 
 def to_16k(audio):
-    raw = ffmpeg(["-f", "f32le", "-ac", 2, "-ar", SR, "-i", "-",
+    raw = ffmpeg(["-f", "f32le", "-ac", 1, "-ar", SR, "-i", "-",
                   "-f", "f32le", "-ac", 1, "-ar", 16000, "-"],
-                 data=audio.T.astype(np.float32).tobytes())
+                 data=audio.mean(0, dtype=np.float32).tobytes())
     return np.frombuffer(raw, np.float32)
 
 
@@ -158,14 +179,14 @@ def lyric_groups(text, size=0):
     lines = lyric_lines(text)
     if size:
         return [lines[i:i + size] for i in range(0, len(lines), size)]
-    if not re.search("[\u3040-\u30ff]", text):
-        return [[s] for s in lines]
     # 세 줄(두 줄)씩 잘 맞아떨어지면 그대로 나눈다: 원문에는 한글이 없고 번역에는 있다
     for n in (3, 2):
         if len(lines) % n == 0:
             cut = [lines[i:i + n] for i in range(0, len(lines), n)]
             if all(not KO.search(g[0]) and KO.search(g[-1]) for g in cut):
                 return cut
+    if not re.search("[\u3040-\u30ff]", text):
+        return [[s] for s in lines]
     out = []
     for s in lines:
         g = out[-1] if out else None
@@ -468,7 +489,7 @@ def restore_order(cues, groups):
 
 def make_cues(words, groups, vocals, everything=True, model=None, lang=None):
     """인식 결과와 가사로 자막을 만든다. everything이면 가사의 모든 줄이 한 번 이상 들어간다."""
-    cues = trim_first_word(cues_from_lyrics(words, groups, fill=False), words)
+    cues = trim_first_word(cues_from_lyrics(words, groups, fill=False), words, vocals)
     if not cues:
         return []
     restore_order(cues, groups)
@@ -638,17 +659,33 @@ def snap_starts(cues, vocals):
     return cues
 
 
-def trim_first_word(cues, words):
-    """첫 단어가 다른 단어보다 유난히 길면 앞의 쉼을 먹은 것이므로 제 길이로 줄인다."""
+def trim_first_word(cues, words, vocals):
+    """줄 앞부분이 그 줄의 평소 빠르기보다 유난히 늘어져 있으면, 앞의 쉼을 먹은 것이므로 줄인다."""
+    env = loudness(vocals)
+    floor = float(np.percentile(env, 10))
+    loud = env > floor + 0.22 * (float(np.percentile(env, 85)) - floor)
     for c in cues:
         ws = [(w, len(units(w.text))) for w in words if c.start - 0.02 <= w.start < c.end]
         ws = [(w, n) for w, n in ws if n]
-        if len(ws) < 3:
-            continue
-        one = float(np.median([(w.end - w.start) / n for w, n in ws[1:]]))
-        w, n = ws[0]
-        if w.end - w.start > one * n * 1.6 + 0.15:
-            c.start = w.end - one * n
+        total = sum(n for _, n in ws)
+        start, done = c.start, 0
+        for k in range(1, len(ws) - 1):
+            done += ws[k - 1][1]
+            if k > 1 and done > 0.45 * total:
+                break
+            each = np.repeat([(w.end - w.start) / n for w, n in ws[k:]], [n for _, n in ws[k:]])
+            if k == 1:
+                each = [(w.end - w.start) / n for w, n in ws[1:]]
+            want = float(np.median(each)) * done
+            end = ws[k - 1][0].end
+            if k == 1:
+                if end - c.start > want * 1.6 + 0.15:
+                    start = max(start, end - want)
+            elif end - c.start > want * 1.8 + 0.6:
+                # 여러 글자에 걸쳐 늘어진 것은 느리게 부른 것일 수도 있어, 실제로 조용했을 때만 줄인다
+                if first_run(~loud[int(c.start / HOP):int(end / HOP)], 40) is not None:
+                    start = max(start, end - want)
+        c.start = start
     return cues
 
 
@@ -815,7 +852,7 @@ def burn(video, cues, out, style, progress=lambda p: None):
         with open(Path(tmp) / "err.txt", "w+b") as err:
             p = subprocess.Popen(
                 [get_ffmpeg_exe(), "-y", "-v", "error", "-progress", "pipe:1", "-i", str(video),
-                 "-vf", "ass=s.ass:fontsdir=fonts", "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264",
+                 "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,ass=s.ass:fontsdir=fonts", "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264",
                  "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "320k",
                  "-movflags", "+faststart", str(out)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, cwd=tmp,
@@ -848,6 +885,8 @@ def place(cues, i, start=None, end=None, keep_length=True):
     """
     c = cues[i]
     prev, nxt = cues[i - 1] if i else None, cues[i + 1] if i + 1 < len(cues) else None
+    if start is not None and prev and nxt and nxt.start - prev.start < 2 * MIN_LEN:
+        start = None  # 앞뒤 줄이 너무 붙어 있어 옮길 자리가 없다
     if start is not None:
         lo = prev.start + MIN_LEN if prev else 0.0
         hi = nxt.start - MIN_LEN if nxt else float("inf")
