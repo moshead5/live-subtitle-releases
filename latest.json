@@ -1,9 +1,9 @@
 {
-  "version": "1.9.9",
+  "version": "1.9.10",
   "runtime": 1,
-  "file": "app-1.9.9.zip",
-  "notes": "보컬 분리 GPU가 일부 그래픽카드에서 틀린 값을 내던 문제 수정 시도",
-  "sha256": "5eff6c2928d8ae6ec3de36cb2251f5d81b5167d44b33b06156cac5b4278dd11a",
+  "file": "app-1.9.10.zip",
+  "notes": "보컬 분리 GPU 점검 강화",
+  "sha256": "124dd5e695a7375640a2aedabd94c6fb662f252a8453e654876e26a861f56f46",
   "exe_url": "",
   "exe_sha256": ""
 }

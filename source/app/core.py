@@ -156,7 +156,7 @@ def demucs_model():
     return get_model("htdemucs").eval()
 
 
-def onnx_forward(m, session):
+def onnx_forward(m, session, feed_only=False):
     """htdemucs의 계산 대부분을 ONNX(GPU)로 하고, 주파수 변환만 CPU로 하는 forward."""
     import torch
     seg = int(m.segment * m.samplerate)
@@ -169,8 +169,10 @@ def onnx_forward(m, session):
         # 큰 덩어리 전체의 평균과 표준편차는 CPU에서 구한다(GPU에서 틀어지는 경우가 있다)
         mean, std = mag.mean(dim=(1, 2, 3), keepdim=True), mag.std(dim=(1, 2, 3), keepdim=True)
         meant, stdt = mix.mean(dim=(1, 2), keepdim=True), mix.std(dim=(1, 2), keepdim=True)
-        x, xt = session.run(None, {"xn": ((mag - mean) / (1e-5 + std)).numpy(),
-                                   "xtn": ((mix - meant) / (1e-5 + stdt)).numpy()})
+        feed = {"xn": ((mag - mean) / (1e-5 + std)).numpy(), "xtn": ((mix - meant) / (1e-5 + stdt)).numpy()}
+        if feed_only:
+            return feed
+        x, xt = session.run(["x", "xt"], feed)
         x = torch.from_numpy(x) * std[:, None] + mean[:, None]
         xt = torch.from_numpy(xt) * stdt[:, None] + meant[:, None]
         y = m._ispec(m._mask(z, x), seg) + xt
