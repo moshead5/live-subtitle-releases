@@ -990,7 +990,7 @@ class Window(QMainWindow):
         use_gpu, self.gpu_note = DEVICES[self.c_device.currentText()], ""
         # 보컬 분리는 Windows의 DirectML로 하므로 NVIDIA가 아니어도 GPU를 쓸 수 있다
         self.dml_wanted = use_gpu and sys.platform == "win32" and not os.environ.get("LSM_NO_DML")
-        if self.dml_wanted and not gpu.dml_installed() and not self.no_dml:
+        if self.dml_wanted and not gpu.dml_installed() and not gpu.dml_package_ready() and not self.no_dml:
             if QMessageBox.question(
                     self, "보컬 분리 GPU", "보컬 분리도 그래픽카드로 하면 몇 배 빨라집니다.\n"
                     "약 200MB를 한 번 내려받아야 합니다. 지금 받을까요?\n\n"

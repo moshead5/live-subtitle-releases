@@ -165,8 +165,15 @@ def onnx_forward(m, session):
         length = mix.shape[-1]
         mix = torch.nn.functional.pad(mix, (0, seg - length))
         z = m._spec(mix)
-        x, xt = session.run(None, {"mix": mix.numpy(), "mag": m._magnitude(z).numpy()})
-        y = m._ispec(m._mask(z, torch.from_numpy(x)), seg) + torch.from_numpy(xt)
+        mag = m._magnitude(z)
+        # 큰 덩어리 전체의 평균과 표준편차는 CPU에서 구한다(GPU에서 틀어지는 경우가 있다)
+        mean, std = mag.mean(dim=(1, 2, 3), keepdim=True), mag.std(dim=(1, 2, 3), keepdim=True)
+        meant, stdt = mix.mean(dim=(1, 2), keepdim=True), mix.std(dim=(1, 2), keepdim=True)
+        x, xt = session.run(None, {"xn": ((mag - mean) / (1e-5 + std)).numpy(),
+                                   "xtn": ((mix - meant) / (1e-5 + stdt)).numpy()})
+        x = torch.from_numpy(x) * std[:, None] + mean[:, None]
+        xt = torch.from_numpy(xt) * stdt[:, None] + meant[:, None]
+        y = m._ispec(m._mask(z, x), seg) + xt
         return y[..., :length]
     return forward
 

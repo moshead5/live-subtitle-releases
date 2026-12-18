@@ -149,18 +149,22 @@ DML_PACKAGE = (_HOST + "88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915
                "f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614", 25)
 _MODEL_HOST = "https://raw.githubusercontent.com/moshead5/live-subtitle-releases/main/models/"
 DML_MODEL_PARTS = [
-    (_MODEL_HOST + "htdemucs_core.onnx.000", "7c85176a1bc3063f6e069972471392e1439af5be0c9841839ac1e32581f2505c", 90),
-    (_MODEL_HOST + "htdemucs_core.onnx.001", "de35b91cd5a83d55fdc6d55511644ba5ea4353c731b6ae0f21774e90cd11a9b6", 84),
+    (_MODEL_HOST + "htdemucs_core2.onnx.000", "2a62f84c475534a84d24520af9b8084011ee06224abc9d4b5de84a0d6d1be3ff", 90),
+    (_MODEL_HOST + "htdemucs_core2.onnx.001", "37b02ad2358a8e810f1dd515bb0ce2a2e0144c59767a1ef544db7e5c699aef50", 84),
 ]
-DML_MODEL_SHA = "1c0167bc9233ef10c56f6d27a015951129e4423ff5cecc8667bf23ff1aa6a8fc"
+DML_MODEL_SHA = "c36cfc5b2417592b002b229fcbb662b5f0efa42287efb59ff6c02bf389b416ed"
 DML = ROOT / "directml-1.24.4"
-DML_MODEL = DML / "htdemucs_core.onnx"
-DML_OK, DML_BAD = ROOT / "dml_ok2.txt", ROOT / "dml_bad2.txt"
+DML_MODEL = DML / "htdemucs_core2.onnx"  # 정규화는 CPU에서 하는 판(GPU에서 큰 평균 계산이 틀어져서)
+DML_OK, DML_BAD = ROOT / "dml_ok3.txt", ROOT / "dml_bad3.txt"
 _session = None
 
 
 def dml_installed():
     return (DML / "onnxruntime").is_dir() and DML_MODEL.is_file()
+
+
+def dml_package_ready():
+    return (DML / "onnxruntime").is_dir()
 
 
 def dml_usable():
@@ -192,10 +196,14 @@ def install_dml(progress):
     total = (DML_PACKAGE[2] + sum(p[2] for p in DML_MODEL_PARTS)) * 1e6
     try:
         part.unlink(missing_ok=True)
-        done = _fetch(DML_PACKAGE[0], DML_PACKAGE[1], part, progress, 0, total)
-        with zipfile.ZipFile(part) as z:
-            z.extractall(tmp, [n for n in z.namelist() if n.startswith("onnxruntime/")])
-        part.unlink()
+        if dml_package_ready():  # 예전에 받은 것이 있으면 모델만 새로 받는다
+            shutil.copytree(DML / "onnxruntime", tmp / "onnxruntime")
+            done = DML_PACKAGE[2] * 1e6
+        else:
+            done = _fetch(DML_PACKAGE[0], DML_PACKAGE[1], part, progress, 0, total)
+            with zipfile.ZipFile(part) as z:
+                z.extractall(tmp, [n for n in z.namelist() if n.startswith("onnxruntime/")])
+            part.unlink()
         model = tmp / DML_MODEL.name
         for url, sha, _ in DML_MODEL_PARTS:
             done = _fetch(url, sha, model, progress, done, total)
@@ -215,23 +223,25 @@ def install_dml(progress):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def dml_session(level=None):
+def dml_session(mode=None):
     """DirectML로 보컬 분리 모델을 연다. GPU에서 돌지 못하면 예외.
 
-    level: 계산 최적화 단계(99 전부, 1 기본만, 0 끔). 시험을 통과한 단계를 dml_ok에 적어 둔다.
+    mode: (계산 최적화 단계 99/1/0, 제조사 전용 가속 사용 여부). 시험을 통과한 것을 dml_ok에 적어 둔다.
     """
     global _session
-    if _session is None or level is not None:
+    if _session is None or mode is not None:
         if str(DML) not in sys.path:
             sys.path.insert(0, str(DML))
         import onnxruntime as ort
         if Path(ort.__file__).resolve().parent.parent != DML.resolve():
             raise AppError("다른 onnxruntime이 이미 올라와 있어 DirectML을 쓸 수 없습니다.")
-        if level is None:
+        if mode is None:
             try:
-                level = int(DML_OK.read_text().strip())
+                level, meta = (int(v) for v in DML_OK.read_text().split())
             except (OSError, ValueError):
-                level = 99
+                level, meta = 99, 1
+        else:
+            level, meta = mode
         opts = ort.SessionOptions()
         opts.enable_mem_pattern = False  # DirectML이 요구하는 설정
         opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
@@ -239,7 +249,8 @@ def dml_session(level=None):
                                          1: ort.GraphOptimizationLevel.ORT_ENABLE_BASIC}.get(
                                              level, ort.GraphOptimizationLevel.ORT_DISABLE_ALL)
         opts.log_severity_level = 3
-        s = ort.InferenceSession(str(DML_MODEL), opts, providers=["DmlExecutionProvider"])
+        dml = {} if meta else {"disable_metacommands": "1"}
+        s = ort.InferenceSession(str(DML_MODEL), opts, providers=[("DmlExecutionProvider", dml)])
         if s.get_providers()[0] != "DmlExecutionProvider":
             raise AppError("DirectML을 쓸 수 없는 그래픽카드입니다.")
         _session = s
@@ -247,31 +258,26 @@ def dml_session(level=None):
 
 
 def run_dml_probe():
-    """자식 프로세스용: GPU로 한 조각을 분리해 CPU 결과와 비교한다. 맞는 설정을 찾으면 그 단계로 끝낸다."""
+    """자식 프로세스용: GPU로 한 조각을 분리해 CPU 결과와 비교한다. 맞는 설정을 찾으면 그 설정으로 끝낸다."""
     import numpy as np
     import torch
     import core
     model = core.demucs_model()
     m = model.models[0] if hasattr(model, "models") else model
-    seg = int(m.segment * m.samplerate)
     g = torch.Generator().manual_seed(1)
-    mix = torch.randn(1, 2, seg, generator=g) * 0.2
-    z = m._spec(mix)
-    mag = m._magnitude(z)
+    mix = torch.randn(1, 2, int(m.segment * m.samplerate), generator=g) * 0.2
     with torch.no_grad():
         want = m(mix)
-    for level in (99, 1, 0):
+    for mode in ((99, 1), (99, 0), (0, 1), (0, 0)):
         try:
-            x, xt = dml_session(level).run(None, {"mix": mix.numpy(), "mag": mag.numpy()})
-            got = m._ispec(m._mask(z, torch.from_numpy(x)), seg) + torch.from_numpy(xt)
+            got = core.onnx_forward(m, dml_session(mode))(mix)
             err = float((want - got).abs().max()) / (float(want.abs().max()) + 1e-6)
-            log(f"[DirectML] 단계 {level}: 오차 {err:.5f}, 주파수쪽 최대 {float(np.abs(x).max()):.3g}, "
-                f"시간쪽 최대 {float(np.abs(xt).max()):.3g}, 정상 최대 {float(want.abs().max()):.3g}")
+            log(f"[DirectML] 설정 {mode}: 오차 {err:.5f}, 최대 {float(got.abs().max()):.3g} (정상 {float(want.abs().max()):.3g})")
         except Exception as e:
-            log(f"[DirectML] 단계 {level}: {e}")
+            log(f"[DirectML] 설정 {mode}: {e}")
             continue
-        if err < 0.02:
-            DML_OK.write_text(str(level))
+        if np.isfinite(err) and err < 0.02:
+            DML_OK.write_text(f"{mode[0]} {mode[1]}")
             sys.exit(0)
     sys.exit(3)
 
