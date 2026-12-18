@@ -1,9 +1,9 @@
 {
-  "version": "1.9.7",
+  "version": "1.9.8",
   "runtime": 1,
-  "file": "app-1.9.7.zip",
-  "notes": "보컬 분리를 그래픽카드로(약 200MB 한 번 받기, NVIDIA·AMD·Intel), 같은 줄을 여러 번 부르면 자동으로 다시 넣기, 노란 줄 줄임, 결과가 매번 같게, 다시 맞추기 빨라짐, N/O 키로 노란 줄 확인, 켠 직후 업데이트 바로 적용",
-  "sha256": "0fec0236ad6819175c5cb0051a55f7a58eeb3311d7c68d4ee6debbb642258d25",
+  "file": "app-1.9.8.zip",
+  "notes": "보컬 분리 GPU 시험 방식 개선, 켜지는 중인 창을 멈춘 창으로 잘못 보던 문제 수정",
+  "sha256": "a5faba4b98f14c1b0549fa2e738c2f120fbc18f052a7234ddf322cbff9f0a020",
   "exe_url": "",
   "exe_sha256": ""
 }

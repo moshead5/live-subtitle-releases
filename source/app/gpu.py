@@ -155,7 +155,7 @@ DML_MODEL_PARTS = [
 DML_MODEL_SHA = "1c0167bc9233ef10c56f6d27a015951129e4423ff5cecc8667bf23ff1aa6a8fc"
 DML = ROOT / "directml-1.24.4"
 DML_MODEL = DML / "htdemucs_core.onnx"
-DML_OK, DML_BAD = ROOT / "dml_ok.txt", ROOT / "dml_bad.txt"
+DML_OK, DML_BAD = ROOT / "dml_ok2.txt", ROOT / "dml_bad2.txt"
 _session = None
 
 
@@ -215,18 +215,29 @@ def install_dml(progress):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def dml_session():
-    """DirectML로 보컬 분리 모델을 연다. GPU에서 돌지 못하면 예외."""
+def dml_session(level=None):
+    """DirectML로 보컬 분리 모델을 연다. GPU에서 돌지 못하면 예외.
+
+    level: 계산 최적화 단계(99 전부, 1 기본만, 0 끔). 시험을 통과한 단계를 dml_ok에 적어 둔다.
+    """
     global _session
-    if _session is None:
+    if _session is None or level is not None:
         if str(DML) not in sys.path:
             sys.path.insert(0, str(DML))
         import onnxruntime as ort
         if Path(ort.__file__).resolve().parent.parent != DML.resolve():
             raise AppError("다른 onnxruntime이 이미 올라와 있어 DirectML을 쓸 수 없습니다.")
+        if level is None:
+            try:
+                level = int(DML_OK.read_text().strip())
+            except (OSError, ValueError):
+                level = 99
         opts = ort.SessionOptions()
         opts.enable_mem_pattern = False  # DirectML이 요구하는 설정
         opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.graph_optimization_level = {99: ort.GraphOptimizationLevel.ORT_ENABLE_ALL,
+                                         1: ort.GraphOptimizationLevel.ORT_ENABLE_BASIC}.get(
+                                             level, ort.GraphOptimizationLevel.ORT_DISABLE_ALL)
         opts.log_severity_level = 3
         s = ort.InferenceSession(str(DML_MODEL), opts, providers=["DmlExecutionProvider"])
         if s.get_providers()[0] != "DmlExecutionProvider":
@@ -236,20 +247,33 @@ def dml_session():
 
 
 def run_dml_probe():
-    """자식 프로세스용: GPU로 한 조각을 분리해 CPU 결과와 같은지 본다. 다르면 종료 코드 3."""
+    """자식 프로세스용: GPU로 한 조각을 분리해 CPU 결과와 비교한다. 맞는 설정을 찾으면 그 단계로 끝낸다."""
+    import numpy as np
     import torch
     import core
-    session = dml_session()
     model = core.demucs_model()
     m = model.models[0] if hasattr(model, "models") else model
+    seg = int(m.segment * m.samplerate)
     g = torch.Generator().manual_seed(1)
-    x = torch.randn(1, 2, 44100 * 3, generator=g) * 0.2
+    mix = torch.randn(1, 2, seg, generator=g) * 0.2
+    z = m._spec(mix)
+    mag = m._magnitude(z)
     with torch.no_grad():
-        want = m(x)
-        got = core.onnx_forward(m, session)(x)
-    err = float((want - got).abs().max()) / (float(want.abs().max()) + 1e-6)
-    log(f"[DirectML] 시험 오차 {err:.5f}")
-    sys.exit(0 if err < 0.02 else 3)
+        want = m(mix)
+    for level in (99, 1, 0):
+        try:
+            x, xt = dml_session(level).run(None, {"mix": mix.numpy(), "mag": mag.numpy()})
+            got = m._ispec(m._mask(z, torch.from_numpy(x)), seg) + torch.from_numpy(xt)
+            err = float((want - got).abs().max()) / (float(want.abs().max()) + 1e-6)
+            log(f"[DirectML] 단계 {level}: 오차 {err:.5f}, 주파수쪽 최대 {float(np.abs(x).max()):.3g}, "
+                f"시간쪽 최대 {float(np.abs(xt).max()):.3g}, 정상 최대 {float(want.abs().max()):.3g}")
+        except Exception as e:
+            log(f"[DirectML] 단계 {level}: {e}")
+            continue
+        if err < 0.02:
+            DML_OK.write_text(str(level))
+            sys.exit(0)
+    sys.exit(3)
 
 
 def dml_checked():
@@ -268,8 +292,9 @@ def dml_checked():
     except (OSError, subprocess.TimeoutExpired) as e:
         log(f"[DirectML] {e}")
         ok = False
-    try:
-        (DML_OK if ok else DML_BAD).write_text("1")
-    except OSError:
-        pass
-    return ok
+    if not ok:
+        try:
+            DML_BAD.write_text("1")
+        except OSError:
+            pass
+    return ok and DML_OK.is_file()

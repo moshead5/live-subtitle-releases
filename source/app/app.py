@@ -1943,6 +1943,8 @@ def close_frozen(seconds=15):
     visit = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     user.EnumWindows.argtypes = [visit, wt.LPARAM]
     user.IsHungAppWindow.argtypes = [wt.HWND]
+    user.IsWindowVisible.argtypes = [wt.HWND]
+    user.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
     user.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
     kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [wt.DWORD, wt.BOOL, wt.DWORD], wt.HANDLE
     kernel.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
@@ -1966,10 +1968,14 @@ def close_frozen(seconds=15):
         found = set()
 
         def each(window, _):
-            if user.IsHungAppWindow(window):
+            # 켜지는 중에 잠깐 응답이 없는 로딩 창이나 실행 파일의 바깥 프로세스는 건드리지 않고,
+            # 다 켜진 뒤의 본 창이 멈춘 경우만 본다
+            if user.IsHungAppWindow(window) and user.IsWindowVisible(window):
+                title = ctypes.create_unicode_buffer(64)
+                user.GetWindowTextW(window, title, 64)
                 pid = wt.DWORD()
                 user.GetWindowThreadProcessId(window, ctypes.byref(pid))
-                if pid.value != os.getpid():
+                if title.value == "라이브 자막 메이커" and pid.value not in (os.getpid(), os.getppid()):
                     found.add(pid.value)
             return True
         user.EnumWindows(visit(each), 0)
