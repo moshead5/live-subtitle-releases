@@ -1,9 +1,9 @@
 {
-  "version": "1.10.0",
+  "version": "1.10.1",
   "runtime": 1,
-  "file": "app-1.10.0.zip",
-  "notes": "새 기능 '라이브 나누기': 라이브 풀영상에서 노래 부분을 찾아 곡마다 자르고, 가사로 곡 제목을 찾아 붙임",
-  "sha256": "c601efa6e7be76d788f820ec22d78d2bcade95daa2c784a2cce65c501962f95d",
+  "file": "app-1.10.1.zip",
+  "notes": "글자 크기를 % 대신 px(영상 픽셀)로도 정할 수 있음",
+  "sha256": "379aa6ea9464bd7df65202159a040394e80c1cfcb6c397d24f1186d10ff145e8",
   "exe_url": "",
   "exe_sha256": ""
 }

@@ -216,7 +216,7 @@ class VideoView(QWidget):
     def look(self, text, r, s):
         """같은 모습으로 그려지는 자막인지 구별하는 값. 높이(margin)는 그림이 아니라 위치라서 뺀다."""
         st = self.style_
-        return (text, round(r.width()), round(s, 4), self.devicePixelRatioF(), st.font, st.size, st.bold, st.color,
+        return (text, round(r.width()), round(s, 4), self.devicePixelRatioF(), st.font, st.size, st.px, st.bold, st.color,
                 st.outline_color, st.outline, st.box, st.soft, st.orig, st.pron,
                 st.orig_color, st.orig_outline, st.pron_color, st.pron_outline)
 

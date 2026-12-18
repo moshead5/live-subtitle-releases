@@ -1141,6 +1141,7 @@ def video_size(video):
 class Style:
     font: str = "Malgun Gothic"
     size: int = 100           # %
+    px: int = 0               # 0보다 크면 크기를 영상 픽셀로 정한다(size 대신)
     bold: bool = True
     color: str = "#ffffff"
     outline_color: str = "#101010"
@@ -1165,7 +1166,15 @@ SOFT = 0.045  # 번짐 세기(글자 크기 대비)
 
 
 def font_px(size, style):
+    """번역(기본) 줄의 글자 크기, 영상 픽셀 단위."""
+    if style.px > 0:
+        return float(style.px)
     return min(size) * 0.06 * style.size / 100
+
+
+def size_as_percent(size, px):
+    """영상 크기 size에서 px 글자가 몇 %인지(5% 단위)."""
+    return max(40, min(250, round(px / (min(size) * 0.06) * 100 / 5) * 5))
 
 
 def ass_color(c, alpha=0):

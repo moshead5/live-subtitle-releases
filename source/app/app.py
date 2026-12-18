@@ -547,11 +547,23 @@ class Window(QMainWindow):
         g.addWidget(self.c_font, 1, 1, 1, 3)
         g.addWidget(self.k_bold, 1, 4)
         g.addWidget(self.k_box, 1, 5)
-        self.s_size = self.spin(40, 250, 5, "size")
+        self.s_size = QSpinBox(minimum=40, maximum=250, singleStep=5, suffix="%")
+        self.s_size.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.s_size.valueChanged.connect(self.on_size)
+        self.c_unit = QComboBox()
+        self.c_unit.addItems(["%", "px"])
+        self.c_unit.setToolTip("%: 영상 크기 대비(영상마다 같은 비율로 보입니다)\n"
+                               "px: 영상의 실제 픽셀(1080p 영상이면 세로 1080 중 몇 픽셀인지)\n"
+                               "원문, 발음 줄은 번역 줄 대비 크기를 따릅니다.")
+        self.c_unit.currentTextChanged.connect(self.on_unit)
+        size_row = QHBoxLayout()
+        size_row.setSpacing(4)
+        size_row.addWidget(self.s_size, 1)
+        size_row.addWidget(self.c_unit)
         self.s_outline = self.spin(0, 20, 1, "outline")
         self.s_margin = self.spin(0, 90, 1, "margin")
         g.addWidget(label("크기"), 2, 0)
-        g.addWidget(self.s_size, 2, 1)
+        g.addLayout(size_row, 2, 1)
         g.addWidget(label("테두리"), 2, 2)
         g.addWidget(self.s_outline, 2, 3)
         self.b_color = self.button("글자색", lambda: self.pick("color"))
@@ -621,7 +633,7 @@ class Window(QMainWindow):
     def use_design(self):
         name = self.c_design.currentText()
         if name in self.designs:
-            self.set_style(**{**dict.fromkeys(self.b_line_colors, ""), **self.designs[name]})
+            self.set_style(**{**dict.fromkeys(self.b_line_colors, ""), "px": 0, **self.designs[name]})
         self.b_design_del.setEnabled(name in self.designs)
 
     def save_design(self):
@@ -683,7 +695,12 @@ class Window(QMainWindow):
         self.k_soft.setChecked(s.soft)
         self.k_bold.setChecked(s.bold)
         self.k_box.setChecked(s.box)
-        for w, v in ((self.s_size, s.size), (self.s_outline, s.outline), (self.s_margin, s.margin),
+        px = s.px > 0
+        self.c_unit.setCurrentText("px" if px else "%")
+        self.s_size.setRange(8, 400) if px else self.s_size.setRange(40, 250)
+        self.s_size.setSingleStep(2 if px else 5)
+        self.s_size.setSuffix("px" if px else "%")
+        for w, v in ((self.s_size, s.px if px else s.size), (self.s_outline, s.outline), (self.s_margin, s.margin),
                      (self.s_orig, s.orig), (self.s_pron, s.pron)):
             w.setValue(v)
         for b, c in ((self.b_color, s.color), (self.b_ocolor, s.outline_color)):
@@ -695,6 +712,27 @@ class Window(QMainWindow):
         self.b_line_same.setEnabled(any(getattr(s, k) for k in self.b_line_colors))
         self.filling = False
         self.view.update()
+
+    def video_px(self):
+        """지금 영상의 크기. 영상이 없으면 1080p로 본다."""
+        w, h = self.view.size_px
+        return (w, h) if w > 0 and h > 0 else (1920, 1080)
+
+    def on_size(self, v):
+        if self.c_unit.currentText() == "px":
+            self.set_style(px=v)
+        else:
+            self.set_style(size=v, px=0)
+
+    def on_unit(self, unit):
+        """단위를 바꿔도 지금 보이는 크기는 그대로 둔다."""
+        if self.filling:
+            return
+        now = core.font_px(self.video_px(), self.style_)
+        if unit == "px":
+            self.set_style(px=max(8, round(now)))
+        else:
+            self.set_style(size=core.size_as_percent(self.video_px(), now), px=0)
 
     def same_line_colors(self):
         self.set_style(**dict.fromkeys(self.b_line_colors, ""))
