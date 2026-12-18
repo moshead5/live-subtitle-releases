@@ -23,8 +23,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer, QTranslator, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
-from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox,
+from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer, QVideoSink
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QDoubleSpinBox,
                                QColorDialog, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox,
@@ -116,6 +116,8 @@ class Window(QMainWindow):
         self.opened = time.monotonic()
         self.whisper = {}                   # {(모델 이름, 장치): 모델}
         self.designs, self.fast, self.volume, self.no_dml = {}, True, 100, False
+        self.frames, self.scrub_sound, self.fps = True, True, 30.0
+        self.scrub_pcm, self.scrub_sink, self.scrub_dev, self.scrub_last = None, None, None, -1
         self.dml_wanted = False
         self.project = self.last_saved = self.recent_video = None
         self.has_saved_cues = False
@@ -176,6 +178,7 @@ class Window(QMainWindow):
         QApplication.instance().installEventFilter(self)
         self.apply_theme()
         self.sync_style_widgets()
+        self.apply_timefmt()
         self.refresh()
         self.set_status("영상을 고르고 가사를 붙여 넣으세요.", 0)
 
@@ -486,8 +489,8 @@ class Window(QMainWindow):
             row.addWidget(w)
         row.addSpacing(16)
         row.addWidget(label("자막 전체", "dim"))
-        self.b_all_back = self.button("0.1초 일찍", lambda: self.shift_all(-0.1), "모든 자막을 앞당깁니다.")
-        self.b_all_fwd = self.button("0.1초 늦게", lambda: self.shift_all(0.1), "모든 자막을 늦춥니다.")
+        self.b_all_back = self.button("0.1초 일찍", lambda: self.shift_all(-self.step()), "모든 자막을 앞당깁니다.")
+        self.b_all_fwd = self.button("0.1초 늦게", lambda: self.shift_all(self.step()), "모든 자막을 늦춥니다.")
         row.addWidget(self.b_all_back)
         row.addWidget(self.b_all_fwd)
         row.addStretch(1)
@@ -496,6 +499,17 @@ class Window(QMainWindow):
                                 ("확대", lambda: self.line.zoom(1.6), "Ctrl+휠"),
                                 ("전체 보기", self.line.zoom_fit, "")):
             row.addWidget(self.button(text, slot, tip))
+        self.c_timefmt = QComboBox()
+        self.c_timefmt.addItems(["초로 보기", "프레임으로 보기"])
+        self.c_timefmt.setToolTip("프레임: 시:분:초:프레임 (프리미어와 같은 방식)\n←/→: 1프레임 이동, Shift+←/→: 5프레임 이동")
+        self.c_timefmt.setCurrentIndex(int(self.frames))
+        self.c_timefmt.currentIndexChanged.connect(lambda i: self.set_frames(bool(i)))
+        self.k_scrub = QCheckBox("끌 때 소리")
+        self.k_scrub.setToolTip("멈춘 상태에서 프레임을 옮기거나 타임라인을 끌 때 그 자리의 소리를 짧게 들려줍니다.")
+        self.k_scrub.setChecked(self.scrub_sound)
+        self.k_scrub.toggled.connect(self.set_scrub_sound)
+        row.addWidget(self.c_timefmt)
+        row.addWidget(self.k_scrub)
         col.addLayout(row)
         self.line.seek.connect(self.scrub)
         self.line.scrub_started.connect(self.on_scrub_start)
@@ -561,7 +575,11 @@ class Window(QMainWindow):
         size_row.addWidget(self.s_size, 1)
         size_row.addWidget(self.c_unit)
         self.s_outline = self.spin(0, 20, 1, "outline")
-        self.s_margin = self.spin(0, 90, 1, "margin")
+        self.s_margin = QDoubleSpinBox(minimum=0.0, maximum=90.0, singleStep=0.1, decimals=1, suffix="%")
+        self.s_margin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.s_margin.setToolTip("화면 아래에서 떨어진 높이. 0.1% 단위로 입력하거나 마우스 휠로 바꿉니다.\n"
+                                 "1080p 영상에서 0.1%는 약 1픽셀입니다. 영상의 자막을 직접 끌어도 됩니다.")
+        self.s_margin.valueChanged.connect(lambda v: self.set_style(margin=round(v, 1)))
         g.addWidget(label("크기"), 2, 0)
         g.addLayout(size_row, 2, 1)
         g.addWidget(label("테두리"), 2, 2)
@@ -756,6 +774,8 @@ class Window(QMainWindow):
             self.fast = bool(d.get("fast", True))
             self.volume = max(0, min(100, int(d.get("volume", 100))))
             self.no_dml = bool(d.get("no_dml", False))
+            self.frames = bool(d.get("frames", True))
+            self.scrub_sound = bool(d.get("scrub_sound", True))
             self.designs = {str(n): clean(x) for n, x in d.get("designs", {}).items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
@@ -764,6 +784,7 @@ class Window(QMainWindow):
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS.write_text(json.dumps({"dark": self.dark, "style": asdict(self.style_), "fast": self.fast, "volume": self.volume, "no_dml": self.no_dml,
+                                            "frames": self.frames, "scrub_sound": self.scrub_sound,
                                             "designs": self.designs},
                                            ensure_ascii=False), encoding="utf-8")
         except OSError:
@@ -985,11 +1006,20 @@ class Window(QMainWindow):
         self.line.peaks = self.line.voice = None
         self.line.zoom_fit()
         video = self.video
+        self.scrub_pcm = None
+        self.fps = core.video_fps(video)
+        self.apply_timefmt()
 
         def target():
             try:
                 self.peaks_ready.emit(video, core.load_peaks(video))
             except Exception:  # 소리가 없는 영상이면 파형만 비워 둔다
+                return
+            try:
+                pcm = core.load_scrub_audio(video)
+                if video == self.video:
+                    self.scrub_pcm = pcm
+            except Exception:
                 pass
         threading.Thread(target=target, daemon=True).start()
 
@@ -1740,6 +1770,10 @@ class Window(QMainWindow):
 
     def scrub(self, t):
         self.target, self.target_until = t, time.monotonic() + 1.0
+        n = ui.frame_of(t, self.fps)
+        if n != self.scrub_last:
+            self.scrub_last = n
+            self.play_scrub(t)
         if not self.scrub_timer.isActive():  # 이동 요청이 쌓여 화면이 뒤늦게 튀지 않게 간격을 둔다
             self.scrub_timer.start()
         self.tick()
@@ -1756,6 +1790,78 @@ class Window(QMainWindow):
 
     def playing(self):
         return self.player.playbackState() == QMediaPlayer.PlayingState
+
+    # ------------------------------------------------ 프레임 단위
+
+    def set_frames(self, on):
+        self.frames = on
+        self.apply_timefmt()
+        self.save_settings()
+
+    def apply_timefmt(self):
+        """시간을 초(01:23.45)로 볼지 프레임(00:01:23:12)으로 볼지."""
+        ui.FPS = self.fps if self.frames else 0.0
+        self.b_all_back.setText("1프레임 일찍" if self.frames else "0.1초 일찍")
+        self.b_all_fwd.setText("1프레임 늦게" if self.frames else "0.1초 늦게")
+        self.l_time.setText(f"{fmt(self.now())} / {fmt(self.line.total)[:-3]}")
+        if self.cues:
+            self.refresh()
+        if getattr(self, "live_songs", None):
+            self.refresh_live()
+        self.line.update()
+
+    def step(self):
+        """한 번 옮길 작은 단위: 프레임 보기면 1프레임, 아니면 0.1초."""
+        return 1 / self.fps if self.frames else 0.1
+
+    def step_frames(self, k):
+        """k프레임 앞/뒤로. 프레임의 한가운데로 가서 정확히 그 장면이 보이게 한다."""
+        if self.playing():
+            self.player.pause()
+        n = max(0, ui.frame_of(self.now(), self.fps) + k)
+        t = min((n + 0.5) / self.fps, max(0.0, self.line.total - 0.5 / self.fps))
+        self.line.follow = True
+        self.seek(t)
+        self.line.reveal(t)
+        self.play_scrub(t)
+
+    def set_scrub_sound(self, on):
+        self.scrub_sound = on
+        self.save_settings()
+
+    def play_scrub(self, t):
+        """멈춘 상태에서 움직일 때 그 자리 소리를 한 프레임(최소 0.07초)만큼 들려준다."""
+        pcm = self.scrub_pcm
+        if not self.scrub_sound or pcm is None or self.playing():
+            return
+        try:
+            if self.scrub_sink is None:
+                fmt_ = QAudioFormat()
+                fmt_.setSampleRate(core.SCRUB_SR)
+                fmt_.setChannelCount(1)
+                fmt_.setSampleFormat(QAudioFormat.Int16)
+                self.scrub_sink = QAudioSink(QMediaDevices.defaultAudioOutput(), fmt_, self)
+                self.scrub_sink.setBufferSize(core.SCRUB_SR * 2 // 4)  # 0.25초: 쌓여서 늦게 들리지 않게
+                self.scrub_dev = self.scrub_sink.start()
+            if self.scrub_dev is None:
+                return
+            sink = self.scrub_sink
+            sink.setVolume(self.audio.volume())
+            if sink.bufferSize() - sink.bytesFree() > core.SCRUB_SR * 2 * 0.05:
+                return  # 아직 앞 소리가 나는 중: 끌 때 소리가 밀리지 않게 건너뛴다
+            n = int(max(0.07, 1 / self.fps) * core.SCRUB_SR)
+            i = int(t * core.SCRUB_SR)
+            piece = pcm[i:i + n].astype(np.float32)
+            if not len(piece):
+                return
+            fade = min(len(piece) // 2, core.SCRUB_SR // 400)  # 2.5ms씩 부드럽게 켜고 꺼서 '딱' 소리를 없앤다
+            if fade:
+                ramp = np.linspace(0, 1, fade, dtype=np.float32)
+                piece[:fade] *= ramp
+                piece[-fade:] *= ramp[::-1]
+            self.scrub_dev.write(piece.astype(np.int16).tobytes())
+        except Exception:
+            self.scrub_sound = False  # 소리 장치 문제면 조용히 끈다(설정은 그대로)
 
     def set_volume(self, v):
         """슬라이더 값을 귀에 자연스러운 크기로 바꾼다."""
@@ -2168,13 +2274,15 @@ class Window(QMainWindow):
         key = {0x54: Qt.Key_T, 0x59: Qt.Key_Y, 0x52: Qt.Key_R, 0x4E: Qt.Key_N, 0x4F: Qt.Key_O, 0x5A: Qt.Key_Z}.get(
             e.nativeVirtualKey() if sys.platform == "win32" else 0, e.key())
         if ctrl:
-            act = {Qt.Key_Z: self.undo, Qt.Key_Left: lambda: self.nudge(-0.1),
-                   Qt.Key_Right: lambda: self.nudge(0.1)}.get(key)
+            act = {Qt.Key_Z: self.undo, Qt.Key_Left: lambda: self.nudge(-self.step()),
+                   Qt.Key_Right: lambda: self.nudge(self.step())}.get(key)
+        elif e.modifiers() & Qt.ShiftModifier and key in (Qt.Key_Left, Qt.Key_Right):
+            act = lambda: self.step_frames(5 if key == Qt.Key_Right else -5)  # noqa: E731
         else:
             act = {Qt.Key_Space: self.toggle_play, Qt.Key_T: self.tap, Qt.Key_Y: self.tap_end,
                    Qt.Key_R: self.replay, Qt.Key_N: self.next_review, Qt.Key_O: self.mark_ok, Qt.Key_Delete: self.delete,
-                   Qt.Key_Left: lambda: self.seek(self.now() - 2),
-                   Qt.Key_Right: lambda: self.seek(self.now() + 2)}.get(key)
+                   Qt.Key_Left: lambda: self.step_frames(-1),
+                   Qt.Key_Right: lambda: self.step_frames(1)}.get(key)
         if not act:
             return False
         if not e.isAutoRepeat() or key in (Qt.Key_Left, Qt.Key_Right):

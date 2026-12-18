@@ -1137,6 +1137,30 @@ def video_size(video):
     return (h, w) if abs(int(rot)) % 180 == 90 else (w, h)  # 휴대폰 세로 영상
 
 
+def video_fps(video):
+    """영상의 초당 프레임 수. 알 수 없으면 30."""
+    import av
+    try:
+        with av.open(str(video)) as f:
+            v = f.streams.video[0]
+            rate = v.average_rate or v.guessed_rate or v.base_rate
+            fps = float(rate) if rate else 30.0
+    except Exception:
+        return 30.0
+    return fps if 1 <= fps <= 240 else 30.0
+
+
+SCRUB_SR = 32000
+
+
+def load_scrub_audio(video, longest=1800):
+    """끌 때 들려줄 소리(모노 32kHz). 30분이 넘는 영상은 메모리를 많이 써서 하지 않는다."""
+    if (duration(video) or 0) > longest:
+        return None
+    raw = ffmpeg(["-i", str(video), "-vn", "-f", "s16le", "-ac", 1, "-ar", SCRUB_SR, "-"], timeout=600)
+    return np.frombuffer(raw, np.int16)
+
+
 @dataclass
 class Style:
     font: str = "Malgun Gothic"
@@ -1147,7 +1171,7 @@ class Style:
     outline_color: str = "#101010"
     outline: int = 7          # 글자 크기 대비 %
     box: bool = False         # 글자 뒤 반투명 상자
-    margin: int = 7           # 화면 아래에서 떨어진 높이 %
+    margin: float = 7.0       # 화면 아래에서 떨어진 높이 % (0.1 단위)
     soft: bool = False        # 테두리를 부드럽게 번지게
     orig: int = 70            # 번역 대비 원문 크기 %
     pron: int = 55            # 번역 대비 발음 크기 %

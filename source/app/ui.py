@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QLineEdit, QTableWidget, QWidget
 
@@ -170,7 +170,7 @@ def stroke(p, path, color, o, lh, soft):
 
 class VideoView(QWidget):
     """영상 위에 저장될 모습 그대로 자막을 그린다. 자막을 끌면 높이가 바뀐다."""
-    margin_changed = Signal(int)
+    margin_changed = Signal(float)
     clicked = Signal()
 
     def __init__(self):
@@ -270,7 +270,7 @@ class VideoView(QWidget):
         if self.drag:
             r, _ = self.video_rect()
             m = self.drag[1] + (self.drag[0] - e.position().y()) / r.height() * 100
-            self.margin_changed.emit(max(0, min(90, round(m))))
+            self.margin_changed.emit(max(0.0, min(90.0, round(m, 1))))
 
     def mouseReleaseEvent(self, _):
         self.drag = None
@@ -305,6 +305,10 @@ class Timeline(QWidget):
         self.active = False
         self.snap_x = None
         self.follow = True  # 재생 위치를 따라 화면을 넘길지. 직접 움직이면 꺼진다
+        # 끌다가 왼쪽/오른쪽 끝에 닿으면 그쪽으로 저절로 넘긴다
+        self.edge_timer = QTimer(self, interval=30)
+        self.edge_timer.timeout.connect(self.edge_scroll)
+        self.drag_x, self.drag_mods = 0.0, Qt.NoModifier
 
     # ---- 좌표
 
@@ -408,7 +412,9 @@ class Timeline(QWidget):
             p.setPen(QColor(c["line"]))
             p.drawLine(QPointF(x, 16), QPointF(x, s0 + self.SUBS))
             p.setPen(QColor(c["dim"]))
-            text = f"{int(t + 1e-6) // 60:02}:{int(t + 1e-6) % 60:02}" + (f".{round(t * 10) % 10}" if step < 1 else "")
+            text = f"{int(t + 1e-6) // 60:02}:{int(t + 1e-6) % 60:02}"
+            if step < 1:
+                text += f":{frame_of(t) % max(1, round(FPS)):02}" if FPS else f".{round(t * 10) % 10}"
             p.drawText(QPointF(x + 4, 13), text)
             k += 1
         # 원래 소리는 흐리게, 분리한 목소리는 진하게
@@ -472,7 +478,8 @@ class Timeline(QWidget):
             return
         self.picked.emit(i, bool(e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)))
         q = self.cues[i]
-        self.press = (part, i, e.position().x(), q.start, q.end)
+        x0 = e.position().x()
+        self.press = (part, i, x0, q.start, q.end, self.t(x0))
 
     def mouseMoveEvent(self, e):
         x = e.position().x()
@@ -480,18 +487,48 @@ class Timeline(QWidget):
             part = self.hit(e.position())[1]
             self.setCursor({"move": Qt.OpenHandCursor, "": Qt.ArrowCursor}.get(part, Qt.SizeHorCursor))
             return
+        self.drag_x, self.drag_mods = x, e.modifiers()
+        self.drag_to(x, e.modifiers())
+        if self.edge_speed(x) and not self.edge_timer.isActive():
+            self.edge_timer.start()
+
+    def edge_speed(self, x):
+        """끝에서 얼마나 안쪽/바깥에 있는지에 따라 넘길 속도(픽셀/번). 가운데면 0."""
+        zone = 36
+        if x < self.HEAD + zone:
+            return -min(40.0, (self.HEAD + zone - x) / 2)
+        if x > self.width() - zone:
+            return min(40.0, (x - self.width() + zone) / 2)
+        return 0.0
+
+    def edge_scroll(self):
+        v = self.edge_speed(self.drag_x)
+        whole = self.span() / self.px() >= self.total - 1e-6
+        if not self.press or not v or whole:
+            self.edge_timer.stop()
+            return
+        before = self.left
+        self.follow = False
+        self.set_left(self.left + v / self.px())
+        if self.left != before:
+            self.drag_to(self.drag_x, self.drag_mods)
+        else:
+            self.edge_timer.stop()  # 맨 끝에 닿았다
+
+    def drag_to(self, x, mods):
         if self.press[0] == "seek":
             self.scrub(x)
             return
-        part, i, x0, start, end = self.press
+        part, i, x0, start, end, t0 = self.press
         if not self.active:
-            if abs(x - x0) < 4:  # 그냥 누른 것은 이동으로 치지 않는다
-                return
+            if abs(self.t(x) - t0) * self.px() < 4:
+                return  # 그냥 누른 것은 이동으로 치지 않는다
             self.active = True
             self.drag_started.emit()
-        t = (end if part == "end" else start) + (x - x0) / self.px()
+        # 끄는 동안 화면이 넘어가도 맞도록 픽셀이 아니라 시각의 차이로 옮긴다
+        t = (end if part == "end" else start) + (self.t(x) - t0)
         self.snap_x = None
-        if not e.modifiers() & Qt.AltModifier:
+        if not mods & Qt.AltModifier:
             marks = [self.pos] + [m for k, q in enumerate(self.cues) if k != i and abs(k - i) < 3
                                   for m in (q.start, q.end)]
             near = min(marks, key=lambda m: abs(m - t))
@@ -506,6 +543,7 @@ class Timeline(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, _):
+        self.edge_timer.stop()
         if self.press and self.press[0] == "seek":
             self.press = None
             self.scrub_done.emit(self.pos)
@@ -534,8 +572,8 @@ class TimeEdit(QLineEdit):
 
     def __init__(self, tip):
         super().__init__()
-        self.setFixedWidth(88)
-        self.setToolTip(tip + "\nEnter: 적용, ↑↓: 0.01초, PageUp/PageDown: 0.1초")
+        self.setFixedWidth(100)
+        self.setToolTip(tip + "\nEnter: 적용, ↑↓: 0.01초(프레임 표시일 때 1프레임), PageUp/PageDown: 0.1초(10프레임)")
         self.value = 0.0
         self.editingFinished.connect(self.commit)
 
@@ -564,7 +602,8 @@ class TimeEdit(QLineEdit):
         self.committed.emit(max(0.0, v + d))
 
     def keyPressEvent(self, e):
-        d = {Qt.Key_Up: .01, Qt.Key_Down: -.01, Qt.Key_PageUp: .1, Qt.Key_PageDown: -.1}.get(e.key())
+        one = 1 / FPS if FPS else .01
+        d = {Qt.Key_Up: one, Qt.Key_Down: -one, Qt.Key_PageUp: one * 10, Qt.Key_PageDown: -one * 10}.get(e.key())
         if d:
             self.step(d)
         else:
@@ -572,18 +611,43 @@ class TimeEdit(QLineEdit):
 
     def wheelEvent(self, e):
         if self.hasFocus():
-            self.step(.01 if e.angleDelta().y() > 0 else -.01)
+            one = 1 / FPS if FPS else .01
+            self.step(one if e.angleDelta().y() > 0 else -one)
             e.accept()
 
 
+FPS = 0.0  # 0이 아니면 시간을 프레임 단위(시:분:초:프레임)로 보여 준다
+
+
+def frame_of(t, fps=None):
+    """t초가 들어 있는 프레임 번호."""
+    return int(math.floor(t * (fps or FPS) + 1e-6))
+
+
 def fmt(t):
+    if FPS:
+        n = frame_of(max(0.0, t))
+        per = max(1, round(FPS))  # 29.97fps도 30프레임마다 1초로 센다(프리미어의 NDF와 같은 방식)
+        sec, ff = divmod(n, per)
+        return f"{sec // 3600:02}:{sec // 60 % 60:02}:{sec % 60:02}:{ff:02}"
     cs = round(t * 100)
     return f"{cs // 6000:02}:{cs // 100 % 60:02}.{cs % 100:02}"
 
 
 def parse(s):
-    m, _, sec = s.strip().rpartition(":")
-    value = float(sec) + 60 * int(m or 0)
+    """'01:23.45'(분:초) 또는 프레임 표시일 때 '00:01:23:12'(시:분:초:프레임)."""
+    s = s.strip()
+    if FPS and "." not in s:
+        parts = [int(x) for x in s.split(":")]
+        if not 1 <= len(parts) <= 4 or any(x < 0 for x in parts):
+            raise ValueError
+        ff = parts[-1]
+        sec = sum(x * 60 ** k for k, x in enumerate(reversed(parts[:-1])))
+        value = (sec * max(1, round(FPS)) + ff) / FPS
+    else:
+        m, _, sec = s.rpartition(":")
+        h, _, m = m.rpartition(":")
+        value = float(sec) + 60 * int(m or 0) + 3600 * int(h or 0)
     if not 0 <= value < 360000:
         raise ValueError
     return value

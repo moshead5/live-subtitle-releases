@@ -1,9 +1,9 @@
 {
-  "version": "1.10.1",
+  "version": "1.11.0",
   "runtime": 1,
-  "file": "app-1.10.1.zip",
-  "notes": "글자 크기를 % 대신 px(영상 픽셀)로도 정할 수 있음",
-  "sha256": "379aa6ea9464bd7df65202159a040394e80c1cfcb6c397d24f1186d10ff145e8",
+  "file": "app-1.11.0.zip",
+  "notes": "프레임 단위 시간 표시(시:분:초:프레임)와 ←/→ 1프레임 이동, 이동할 때 소리 듣기, 끌 때 타임라인 자동 넘김, 자막 높이 0.1% 단위",
+  "sha256": "eb68e7047e7dcbf54e20a80af277a19d7c1182aac6b54707eedfd5b153de8dfb",
   "exe_url": "",
   "exe_sha256": ""
 }
