@@ -337,6 +337,11 @@ def line_roles(text):
 def line_scales(text, style):
     """줄별 글자 크기 비율. 원문(+발음)+한글 번역 자막만 줄마다 다르게 한다."""
     k = {"orig": style.orig / 100, "pron": style.pron / 100, "main": 1.0}
+    if style.px > 0:  # px 단위면 원문, 발음도 정한 픽셀 그대로
+        for role in ("orig", "pron"):
+            v = getattr(style, role + "_px")
+            if v > 0:
+                k[role] = v / style.px
     return [k[r] for r in line_roles(text)]
 
 
@@ -1175,6 +1180,8 @@ class Style:
     soft: bool = False        # 테두리를 부드럽게 번지게
     orig: int = 70            # 번역 대비 원문 크기 %
     pron: int = 55            # 번역 대비 발음 크기 %
+    orig_px: int = 0          # px 단위일 때 원문 줄 크기(영상 픽셀). 0이면 위의 % 비율을 따른다
+    pron_px: int = 0          # px 단위일 때 발음 줄 크기
     # 원문/발음 줄의 글자색과 테두리색. 비어 있으면 위의 color, outline_color를 따른다
     orig_color: str = ""
     orig_outline: str = ""
@@ -1194,6 +1201,16 @@ def font_px(size, style):
     if style.px > 0:
         return float(style.px)
     return min(size) * 0.06 * style.size / 100
+
+
+def line_px(style, role):
+    """px 단위일 때 원문/발음 줄의 픽셀 크기."""
+    return getattr(style, role + "_px") or max(4, round(style.px * getattr(style, role) / 100))
+
+
+def line_scales_px(style, role):
+    """번역 줄 대비 원문/발음 줄 비율."""
+    return line_px(style, role) / style.px if style.px > 0 else getattr(style, role) / 100
 
 
 def size_as_percent(size, px):

@@ -1,9 +1,9 @@
 {
-  "version": "1.11.0",
+  "version": "1.11.1",
   "runtime": 1,
-  "file": "app-1.11.0.zip",
-  "notes": "프레임 단위 시간 표시(시:분:초:프레임)와 ←/→ 1프레임 이동, 이동할 때 소리 듣기, 끌 때 타임라인 자동 넘김, 자막 높이 0.1% 단위",
-  "sha256": "eb68e7047e7dcbf54e20a80af277a19d7c1182aac6b54707eedfd5b153de8dfb",
+  "file": "app-1.11.1.zip",
+  "notes": "작업 저장(Ctrl+S)과 저장본 되돌리기, px 단위에서 원문·발음 크기도 픽셀로",
+  "sha256": "84f97f4f430f637fc1d8067c29bfca73cca522b642effdd420371b53d021baaf",
   "exe_url": "",
   "exe_sha256": ""
 }

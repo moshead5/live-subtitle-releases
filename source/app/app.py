@@ -1,6 +1,7 @@
 """라이브 자막 메이커: 라이브 영상 + 가사 -> 싱크 맞춘 자막 영상."""
 import os
 import re
+import shutil
 import sys
 
 if sys.stdout is None:  # 창 전용 exe에는 콘솔이 없어 출력하는 라이브러리가 죽는다
@@ -24,7 +25,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, Qt, QTimer, QTranslator, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon
 from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer, QVideoSink
-from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QDoubleSpinBox,
+from PySide6.QtWidgets import (QMenu, QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QDoubleSpinBox,
                                QColorDialog, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox,
@@ -444,6 +445,11 @@ class Window(QMainWindow):
         for b in (self.b_add, self.b_del, self.b_merge, self.b_undo):
             ops.addWidget(b)
         ops.addStretch(1)
+        self.b_save = self.button("작업 저장", self.manual_save,
+                                  "지금 상태를 저장본으로 따로 남깁니다 (Ctrl+S). 자동 저장은 2초마다 따로 됩니다.")
+        self.b_saves = self.button("저장본", self.show_saves, "Ctrl+S로 남긴 저장본으로 되돌립니다.")
+        ops.addWidget(self.b_save)
+        ops.addWidget(self.b_saves)
         self.b_srt = self.button("SRT 저장", self.save_srt)
         self.b_burn = self.button("자막 영상 저장", self.burn, name="primary")
         ops.addWidget(self.b_srt)
@@ -568,7 +574,7 @@ class Window(QMainWindow):
         self.c_unit.addItems(["%", "px"])
         self.c_unit.setToolTip("%: 영상 크기 대비(영상마다 같은 비율로 보입니다)\n"
                                "px: 영상의 실제 픽셀(1080p 영상이면 세로 1080 중 몇 픽셀인지)\n"
-                               "원문, 발음 줄은 번역 줄 대비 크기를 따릅니다.")
+                               "px로 바꾸면 원문, 발음 줄도 픽셀로 따로 정합니다.")
         self.c_unit.currentTextChanged.connect(self.on_unit)
         size_row = QHBoxLayout()
         size_row.setSpacing(4)
@@ -596,11 +602,15 @@ class Window(QMainWindow):
         g.addWidget(self.k_soft, 3, 4, 1, 2)
         self.s_orig = self.spin(30, 150, 5, "orig")
         self.s_pron = self.spin(30, 150, 5, "pron")
+        for w, role in ((self.s_orig, "orig"), (self.s_pron, "pron")):
+            w.valueChanged.disconnect()
+            w.valueChanged.connect(lambda v, r=role: self.on_line_size(r, v))
         g.addWidget(label("원문"), 4, 0)
         g.addWidget(self.s_orig, 4, 1)
         g.addWidget(label("발음"), 4, 2)
         g.addWidget(self.s_pron, 4, 3)
-        g.addWidget(label("번역 대비 크기", "dim"), 4, 4, 1, 2)
+        self.l_line_size = label("번역 대비 크기", "dim")
+        g.addWidget(self.l_line_size, 4, 4, 1, 2)
         # 줄마다 색: 원문, 발음 줄만 따로 정하고, 번역(그 외 모든 자막)은 위의 글자색/테두리색을 쓴다
         tip = ("일본어처럼 원문, 발음, 번역이 함께 있는 자막에서 이 줄의 색을 따로 정합니다.\n"
                "정하지 않으면 위의 글자색, 테두리색을 따릅니다. 번역 줄은 위의 색을 씁니다.")
@@ -718,8 +728,14 @@ class Window(QMainWindow):
         self.s_size.setRange(8, 400) if px else self.s_size.setRange(40, 250)
         self.s_size.setSingleStep(2 if px else 5)
         self.s_size.setSuffix("px" if px else "%")
+        for w in (self.s_orig, self.s_pron):
+            w.setRange(4, 400) if px else w.setRange(30, 150)
+            w.setSingleStep(1 if px else 5)
+            w.setSuffix("px" if px else "%")
+        self.l_line_size.setText("영상 픽셀 크기" if px else "번역 대비 크기")
         for w, v in ((self.s_size, s.px if px else s.size), (self.s_outline, s.outline), (self.s_margin, s.margin),
-                     (self.s_orig, s.orig), (self.s_pron, s.pron)):
+                     (self.s_orig, core.line_px(s, "orig") if px else s.orig),
+                     (self.s_pron, core.line_px(s, "pron") if px else s.pron)):
             w.setValue(v)
         for b, c in ((self.b_color, s.color), (self.b_ocolor, s.outline_color)):
             b.setStyleSheet(f"border-bottom: 4px solid {c};")
@@ -746,11 +762,24 @@ class Window(QMainWindow):
         """단위를 바꿔도 지금 보이는 크기는 그대로 둔다."""
         if self.filling:
             return
-        now = core.font_px(self.video_px(), self.style_)
+        s = self.style_
+        now = core.font_px(self.video_px(), s)
         if unit == "px":
-            self.set_style(px=max(8, round(now)))
+            px = max(8, round(now))
+            self.set_style(px=px, orig_px=max(4, round(now * s.orig / 100)), pron_px=max(4, round(now * s.pron / 100)))
         else:
-            self.set_style(size=core.size_as_percent(self.video_px(), now), px=0)
+            # 원문, 발음은 지금 보이는 비율을 %로 옮긴다
+            ratio = {r: core.line_scales_px(s, r) for r in ("orig", "pron")}
+            self.set_style(size=core.size_as_percent(self.video_px(), now), px=0, orig_px=0, pron_px=0,
+                           orig=max(30, min(150, round(ratio["orig"] * 100))),
+                           pron=max(30, min(150, round(ratio["pron"] * 100))))
+
+    def on_line_size(self, role, v):
+        """원문/발음 크기. px 단위면 픽셀로, 아니면 번역 대비 %로 정한다."""
+        if self.style_.px > 0:
+            self.set_style(**{role + "_px": v})
+        else:
+            self.set_style(**{role: v})
 
     def same_line_colors(self):
         self.set_style(**dict.fromkeys(self.b_line_colors, ""))
@@ -869,6 +898,8 @@ class Window(QMainWindow):
         self.b_merge.setEnabled(idle and len(self.rows()) > 1)
         self.t_cue.setEnabled(idle and row >= 0)
         self.b_undo.setEnabled(idle and bool(self.undo_stack))
+        self.b_save.setEnabled(idle)
+        self.b_saves.setEnabled(idle)
         self.b_add.setEnabled(idle)
         self.line.setEnabled(idle)
         for w in (self.e_start, self.e_end, self.e_len):
@@ -900,6 +931,73 @@ class Window(QMainWindow):
         self.has_saved_cues = bool(cues)
         self.l_saved.setText(time.strftime("자동 저장됨 %H:%M:%S"))
 
+    KEEP_SAVES = 30
+
+    def manual_save(self):
+        """자동 저장과 별개로, 지금 상태를 시각이 붙은 저장본으로 남긴다. 나중에 '저장본'에서 되돌릴 수 있다."""
+        if not self.video or not self.project:
+            self.set_status("영상을 먼저 여세요.", 0)
+            return
+        lyrics = self.t_lyrics.toPlainText()
+        if not self.cues and not lyrics.strip():
+            self.set_status("저장할 가사나 자막이 없습니다.", 0)
+            return
+        data = self.project_data(self.video, self.cues, lyrics, self.now(), None)
+        folder = self.project.with_suffix(".saves")
+        try:
+            name = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}.json"
+            core.save_project(folder / name, data)
+            if self.cues or not self.has_saved_cues:
+                self.last_saved = None
+                self.autosave()
+            for f in sorted(folder.glob("*.json"), reverse=True)[self.KEEP_SAVES:]:
+                f.unlink()
+        except OSError as e:
+            self.l_saved.setText(f"저장 실패: {e.strerror or e}")
+            self.set_status(f"저장하지 못했습니다: {e.strerror or e}", 0)
+            return
+        stamp = time.strftime("%H:%M:%S")
+        self.l_saved.setText(f"저장됨 {stamp}")
+        self.set_status(f"저장했습니다 ({stamp}). '저장본'에서 이 상태로 언제든 되돌릴 수 있습니다.", 0)
+        self.update_buttons()
+
+    def saves(self):
+        if not self.project:
+            return []
+        out = []
+        for f in sorted(self.project.with_suffix(".saves").glob("*.json"), reverse=True):
+            d = core.load_project(f)
+            if d:
+                out.append(d)
+        return out
+
+    def show_saves(self):
+        items = self.saves()
+        menu = QMenu(self)
+        if not items:
+            menu.addAction("아직 저장본이 없습니다. Ctrl+S로 남기세요.").setEnabled(False)
+        for d in items:
+            when = time.strftime("%m월 %d일 %H:%M:%S", time.localtime(d["time"]))
+            what = f"자막 {len(d['cues'])}줄" if d["cues"] else "가사만"
+            menu.addAction(f"{when}  ·  {what}").triggered.connect(lambda _=False, d=d: self.load_save(d))
+        menu.exec(self.b_saves.mapToGlobal(self.b_saves.rect().bottomLeft()))
+
+    def load_save(self, d):
+        if self.busy:
+            return
+        if d["cues"]:
+            self.snapshot()
+            self.cues = [replace(c) for c in d["cues"]]
+            self.t_lyrics.setPlainText(d["lyrics"])
+            self.show_editor()
+            self.refresh(0)
+            self.seek(d["pos"])
+        else:
+            self.t_lyrics.setPlainText(d["lyrics"])
+        when = time.strftime("%H:%M:%S", time.localtime(d["time"]))
+        self.set_status(f"{when}에 저장한 상태로 되돌렸습니다. 마음에 안 들면 되돌리기(Ctrl+Z)를 누르세요.", 0)
+        self.update_buttons()
+
     def project_data(self, video, cues, lyrics, pos, voice):
         if voice is not None:
             voice = base64.b64encode((np.clip(voice, 0, 1) * 255).astype(np.uint8).tobytes()).decode()
@@ -913,6 +1011,7 @@ class Window(QMainWindow):
             files = sorted(AUTOSAVE.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
             for f in files[KEEP_PROJECTS:]:
                 f.unlink()
+                shutil.rmtree(f.with_suffix(".saves"), ignore_errors=True)
                 f.with_suffix(".vox.npy").unlink(missing_ok=True)
         except OSError:
             return None
@@ -2265,6 +2364,12 @@ class Window(QMainWindow):
         if (e.type() == QEvent.KeyPress and e.key() == Qt.Key_Escape and self.pages.currentIndex() == 1
                 and QApplication.focusWidget() is self.t_cue):
             self.table.setFocus()  # 내용 칸에서 Esc를 누르면 단축키를 다시 쓸 수 있게 목록으로 돌아간다
+            return True
+        if (e.type() == QEvent.KeyPress and e.modifiers() & Qt.ControlModifier and self.isActiveWindow()
+                and (e.key() == Qt.Key_S or sys.platform == "win32" and e.nativeVirtualKey() == 0x53)
+                and self.pages.currentIndex() in (0, 1) and not e.isAutoRepeat()):
+            if not self.busy:
+                self.manual_save()
             return True
         if (e.type() != QEvent.KeyPress or self.pages.currentIndex() != 1 or not self.isActiveWindow()
                 or isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))):
