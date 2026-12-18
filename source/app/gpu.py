@@ -155,7 +155,7 @@ DML_MODEL_PARTS = [
 DML_MODEL_SHA = "29114049e7c8a6c81531ba682826d3a2d6ed6a8a55b6899c2a4528c57fad905e"
 DML = ROOT / "directml-1.24.4"
 DML_MODEL = DML / "htdemucs_core4.onnx"  # 정규화(GroupNorm 등)를 기본 연산으로 풀어 쓴 판(DirectML에서 틀어져서)
-DML_OK, DML_BAD = ROOT / "dml_ok5.txt", ROOT / "dml_bad5.txt"
+DML_OK, DML_BAD = ROOT / "dml_ok6.txt", ROOT / "dml_bad6.txt"
 _session = None
 
 
@@ -279,6 +279,31 @@ def run_dml_probe():
         if np.isfinite(err) and err < 0.02:
             DML_OK.write_text(f"{mode[0]} {mode[1]}")
             sys.exit(0)
+    try:  # 기본 계산 하나하나를 GPU와 CPU로 비교해 남긴다(다음 수정에 쓴다)
+        import onnxruntime as ort
+        diag = ROOT / "dml_diag.onnx"
+        diag.unlink(missing_ok=True)
+        _fetch(_MODEL_HOST + "diag.onnx", "dc56f23624324e9fcf710dff603511f2f0a81f92b68a455ec62ca0e8fed3dc40", diag,
+               lambda p: None, 0, 1)
+        r = np.random.default_rng(0)
+        feed = {"xn": r.standard_normal((1, 4, 2048, 336), np.float32),
+                "xtn": r.standard_normal((1, 2, 343980), np.float32), "v": r.standard_normal(48000, np.float32)}
+        ref = ort.InferenceSession(str(diag), providers=["CPUExecutionProvider"])
+        names = [o.name for o in ref.get_outputs()]
+        want = ref.run(None, feed)
+        for dev in (0, 1):
+            try:
+                opts = ort.SessionOptions()
+                opts.enable_mem_pattern = False
+                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                sess = ort.InferenceSession(str(diag), opts, providers=[("DmlExecutionProvider", {"device_id": str(dev)})])
+                got = sess.run(None, feed)
+                log(f"[DirectML] 기본 계산 비교(장치 {dev}): " + ", ".join(
+                    f"{n}={float(np.abs(x - y).max() / (np.abs(y).max() + 1e-6)):.3g}" for n, x, y in zip(names, got, want)))
+            except Exception as e:
+                log(f"[DirectML] 장치 {dev}: {e}")
+    except Exception as e:
+        log(f"[DirectML] 기본 계산 비교 실패: {e}")
     try:  # 어느 층에서 틀어지는지 남긴다(다음 수정에 쓴다)
         import onnxruntime as ort
         feed = core.onnx_forward(m, None, feed_only=True)(mix)
