@@ -1,9 +1,9 @@
 {
-  "version": "1.9.13",
+  "version": "1.9.14",
   "runtime": 1,
-  "file": "app-1.9.13.zip",
-  "notes": "보컬 분리 GPU 계산 수정",
-  "sha256": "f881621b91be12d03ff88b6a091bcb951fa510b28b73ab6a6a98c9d913abfeeb",
+  "file": "app-1.9.14.zip",
+  "notes": "디자인에 '줄별 색' 추가: 원문, 발음 줄의 글자색과 테두리색을 따로 정할 수 있음",
+  "sha256": "d32ecbf65fb40db3507b8172a5602dcaa9e1d84ddcd3885b05a2c948fae0cca4",
   "exe_url": "",
   "exe_sha256": ""
 }

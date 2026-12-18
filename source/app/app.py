@@ -558,6 +558,22 @@ class Window(QMainWindow):
         g.addWidget(label("발음"), 4, 2)
         g.addWidget(self.s_pron, 4, 3)
         g.addWidget(label("번역 대비 크기", "dim"), 4, 4, 1, 2)
+        # 줄마다 색: 원문, 발음 줄만 따로 정하고, 번역(그 외 모든 자막)은 위의 글자색/테두리색을 쓴다
+        tip = ("일본어처럼 원문, 발음, 번역이 함께 있는 자막에서 이 줄의 색을 따로 정합니다.\n"
+               "정하지 않으면 위의 글자색, 테두리색을 따릅니다. 번역 줄은 위의 색을 씁니다.")
+        self.b_line_colors = {}
+        line_row = QHBoxLayout()
+        line_row.setSpacing(6)
+        for key, text in (("orig_color", "원문 글자"), ("orig_outline", "원문 테두리"),
+                          ("pron_color", "발음 글자"), ("pron_outline", "발음 테두리")):
+            b = self.button(text, lambda k=key: self.pick(k), tip)
+            self.b_line_colors[key] = b
+            line_row.addWidget(b)
+        self.b_line_same = self.button("같게", self.same_line_colors, "원문, 발음 줄도 위의 글자색, 테두리색을 따르게 되돌립니다.")
+        line_row.addWidget(self.b_line_same)
+        line_row.addStretch(1)
+        g.addWidget(label("줄별 색"), 5, 0)
+        g.addLayout(line_row, 5, 1, 1, 5)
         g.setColumnStretch(1, 1)
         g.setColumnStretch(3, 1)
         self.c_design = QComboBox()
@@ -565,17 +581,17 @@ class Window(QMainWindow):
         self.c_design.setToolTip("고르면 저장해 둔 글꼴, 색, 크기, 높이가 한꺼번에 적용됩니다.")
         self.c_design.activated.connect(lambda _: self.use_design())
         self.b_design_del = self.button("지우기", self.delete_design)
-        g.addWidget(label("내 디자인"), 5, 0)
-        g.addWidget(self.c_design, 5, 1, 1, 3)
-        g.addWidget(self.button("지금 것 저장", self.save_design), 5, 4)
-        g.addWidget(self.b_design_del, 5, 5)
+        g.addWidget(label("내 디자인"), 6, 0)
+        g.addWidget(self.c_design, 6, 1, 1, 3)
+        g.addWidget(self.button("지금 것 저장", self.save_design), 6, 4)
+        g.addWidget(self.b_design_del, 6, 5)
         self.k_fast = QCheckBox("영상 저장할 때 그래픽카드 쓰기 (빠름)")
         self.k_fast.setToolTip("NVIDIA, 인텔, AMD 중 되는 것을 찾아 씁니다. 안 되면 CPU로 저장합니다.\n"
                                "끄면 느리지만 같은 화질에서 파일이 더 작습니다.")
         self.k_fast.setChecked(self.fast)
         self.k_fast.toggled.connect(self.set_fast)
-        g.addWidget(self.k_fast, 6, 0, 1, 6)
-        g.setRowStretch(7, 1)
+        g.addWidget(self.k_fast, 7, 0, 1, 6)
+        g.setRowStretch(8, 1)
         self.list_designs()
         return box
 
@@ -592,7 +608,7 @@ class Window(QMainWindow):
     def use_design(self):
         name = self.c_design.currentText()
         if name in self.designs:
-            self.set_style(**self.designs[name])
+            self.set_style(**{**dict.fromkeys(self.b_line_colors, ""), **self.designs[name]})
         self.b_design_del.setEnabled(name in self.designs)
 
     def save_design(self):
@@ -659,11 +675,21 @@ class Window(QMainWindow):
             w.setValue(v)
         for b, c in ((self.b_color, s.color), (self.b_ocolor, s.outline_color)):
             b.setStyleSheet(f"border-bottom: 4px solid {c};")
+        for key, b in self.b_line_colors.items():  # 따로 정한 색은 굵은 밑줄, 따르는 색은 점선
+            own = getattr(s, key)
+            c = own or (s.outline_color if key.endswith("outline") else s.color)
+            b.setStyleSheet(f"border-bottom: 4px {'solid' if own else 'dotted'} {c};")
+        self.b_line_same.setEnabled(any(getattr(s, k) for k in self.b_line_colors))
         self.filling = False
         self.view.update()
 
+    def same_line_colors(self):
+        self.set_style(**dict.fromkeys(self.b_line_colors, ""))
+
     def pick(self, key):
-        c = QColorDialog.getColor(QColor(getattr(self.style_, key)), self, "색 선택")
+        s = self.style_
+        now = getattr(s, key) or (s.outline_color if key.endswith("outline") else s.color)
+        c = QColorDialog.getColor(QColor(now), self, "색 선택")
         if c.isValid():
             self.set_style(**{key: c.name()})
 

@@ -325,13 +325,26 @@ def plain(s):
     return "".join(c for c in unicodedata.normalize("NFKC", s).lower() if c.isalnum())
 
 
-def line_scales(text, style):
-    """줄별 글자 크기 비율. 원문(+발음)+한글 번역 자막만 줄마다 다르게 한다."""
+def line_roles(text):
+    """줄마다 '원문', '발음', '번역' 중 무엇인지. 원문(+발음)+한글 번역 자막이 아니면 모두 '번역'처럼 다룬다."""
     lines = text.split("\n")
     n = len(lines)
     if n < 2 or KO.search(lines[0]) or not KO.search(lines[-1]):
-        return [1.0] * n
-    return [style.orig / 100] + [style.pron / 100] * (n - 2) + [1.0]
+        return ["main"] * n
+    return ["orig"] + ["pron"] * (n - 2) + ["main"]
+
+
+def line_scales(text, style):
+    """줄별 글자 크기 비율. 원문(+발음)+한글 번역 자막만 줄마다 다르게 한다."""
+    k = {"orig": style.orig / 100, "pron": style.pron / 100, "main": 1.0}
+    return [k[r] for r in line_roles(text)]
+
+
+def line_colors(text, style):
+    """줄별 (글자색, 테두리색)."""
+    pick = {"orig": (style.orig_color, style.orig_outline), "pron": (style.pron_color, style.pron_outline),
+            "main": ("", "")}
+    return [(pick[r][0] or style.color, pick[r][1] or style.outline_color) for r in line_roles(text)]
 
 
 def lyric_lines(text):
@@ -1137,6 +1150,11 @@ class Style:
     soft: bool = False        # 테두리를 부드럽게 번지게
     orig: int = 70            # 번역 대비 원문 크기 %
     pron: int = 55            # 번역 대비 발음 크기 %
+    # 원문/발음 줄의 글자색과 테두리색. 비어 있으면 위의 color, outline_color를 따른다
+    orig_color: str = ""
+    orig_outline: str = ""
+    pron_color: str = ""
+    pron_outline: str = ""
 
 
 FONT_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "fonts"
@@ -1168,8 +1186,8 @@ def write_ass(cues, path, size, style):
         s = s.replace("\\", "＼").replace("{", "(").replace("}", ")")
         return "\\N".join(
             f"{{\\fs{fs * k:.1f}\\bord{fs * k * style.outline / 100:.1f}"
-            f"\\blur{fs * k * SOFT if style.soft else 0:.1f}}}{line}"
-            for line, k in zip(s.split("\n"), line_scales(s, style)))
+            f"\\blur{fs * k * SOFT if style.soft else 0:.1f}\\c{ass_color(c)}&\\3c{ass_color(o)}&}}{line}"
+            for line, k, (c, o) in zip(s.split("\n"), line_scales(s, style), line_colors(s, style)))
 
     path.write_text(f"""[Script Info]
 ScriptType: v4.00+

@@ -109,18 +109,18 @@ def shape_text(text, st, width, size_px, s, ratio):
     """글자를 윤곽선으로 바꾼다. 글꼴을 쓰므로 화면 스레드에서만 부른다(두 곳에서 글꼴을 같이 만지지 않게)."""
     h = core.font_px(size_px, st) * s
     rows = []
-    for raw, k in zip(text.split("\n"), core.line_scales(text, st)):
+    for raw, k, colors in zip(text.split("\n"), core.line_scales(text, st), core.line_colors(text, st)):
         font = make_font(st, h * k)
         fm = QFontMetricsF(font)
-        rows += [(t, font, fm, h * k) for t in wrap(raw, fm, width * .86)]
+        rows += [(t, font, fm, h * k, colors) for t in wrap(raw, fm, width * .86)]
     total = sum(x[3] for x in rows)
-    widest = max(fm.horizontalAdvance(t) for t, _, fm, _ in rows)
+    widest = max(fm.horizontalAdvance(t) for t, _, fm, _, _ in rows)
     pad = math.ceil(h * (.3 + st.outline / 100 + core.SOFT * 2)) + 2
     paths, y = [], pad
-    for t, font, fm, lh in rows:
+    for t, font, fm, lh, colors in rows:
         path = QPainterPath()
         path.addText(QPointF(pad + (widest - fm.horizontalAdvance(t)) / 2, y + fm.ascent()), font, t)
-        paths.append((path, lh))
+        paths.append((path, lh, colors))
         y += lh
     return paths, st, pad, widest, total, h, ratio
 
@@ -136,7 +136,7 @@ def paint_text(paths, st, pad, widest, total, h, ratio):
     if st.box:
         e = h * .22
         p.fillRect(QRectF(pad - e, pad - e, widest + e * 2, total + e * 2), QColor(0, 0, 0, 153))
-    for path, lh in paths:
+    for path, lh, (_, line) in paths:
         o = lh * st.outline / 100
         if o and not st.box:
             p.save()
@@ -144,9 +144,9 @@ def paint_text(paths, st, pad, widest, total, h, ratio):
             stroke(p, path, QColor(0, 0, 0, 120), o, lh, st.soft)
             p.restore()
         if o:
-            stroke(p, path, QColor(st.outline_color), o, lh, st.soft)
-    for path, _ in paths:
-        p.fillPath(path, QColor(st.color))
+            stroke(p, path, QColor(line), o, lh, st.soft)
+    for path, _, (fill, _) in paths:
+        p.fillPath(path, QColor(fill))
     p.end()
     return image, pad, widest, total
 
@@ -217,7 +217,8 @@ class VideoView(QWidget):
         """같은 모습으로 그려지는 자막인지 구별하는 값. 높이(margin)는 그림이 아니라 위치라서 뺀다."""
         st = self.style_
         return (text, round(r.width()), round(s, 4), self.devicePixelRatioF(), st.font, st.size, st.bold, st.color,
-                st.outline_color, st.outline, st.box, st.soft, st.orig, st.pron)
+                st.outline_color, st.outline, st.box, st.soft, st.orig, st.pron,
+                st.orig_color, st.orig_outline, st.pron_color, st.pron_outline)
 
     def prepared(self, text, r, s):
         key = self.look(text, r, s)
