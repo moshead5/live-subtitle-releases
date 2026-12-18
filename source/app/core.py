@@ -694,14 +694,18 @@ def fit_starts(cues, vocals, sizes, top=None):
         ia, ib = (min(len(voiced) - 1, max(0, int(t / HOP))) for t in (a, b))
         return max(0.05, float(voiced[ib] - voiced[ia]))
 
+    # 줄은 보통 숨을 쉰 뒤에 시작한다: 직전 0.6초 안에 조용한 틈이 있었는지(0~1)
+    quiet = np.array([top - float(db[max(0, int(t / HOP) - 60):max(1, int(t / HOP) - 3)].min()) for t in times])
+    pause = np.clip((quiet - 8) / 14, 0, 1)
     rate = float(np.median([sung(a.start, b.start) / z for a, b, z in zip(cues, cues[1:], sizes)] or [0.2]))
     options = []
     for c in cues:
         guesses = [float(c.start), *map(float, getattr(c, "alts", []))]
-        reach, soft = (4.0, 2.5) if c.review else (2.0, 1.0)
+        reach, soft = (4.0, 2.5) if c.review else (FIT_REACH, FIT_SOFT)
         far = np.min([np.abs(times - g) + (0.15 if k else 0) for k, g in enumerate(guesses)], axis=0)
         near = np.flatnonzero(far <= reach)
-        options.append([(float(times[j]), FIT_ONSET * float(power[j]) - float(far[j]) / soft) for j in near]
+        options.append([(float(times[j]), FIT_ONSET * float(power[j]) + FIT_PAUSE * float(pause[j]) - float(far[j]) / soft)
+                        for j in near]
                        + [(guesses[0], -0.2)])
     best = [[(score, -1) for _, score in options[0]]]
     for i in range(1, len(cues)):
@@ -731,7 +735,7 @@ def fit_starts(cues, vocals, sizes, top=None):
     return cues
 
 
-FIT_ONSET, FIT_LENGTH = 2.0, 1.5
+FIT_ONSET, FIT_LENGTH, FIT_PAUSE, FIT_REACH, FIT_SOFT = 2.0, 1.5, 3.0, 2.5, 1.5
 
 
 def fit_ends(cues, vocals, top=None):
