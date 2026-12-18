@@ -1,9 +1,9 @@
 {
-  "version": "1.9.10",
+  "version": "1.9.11",
   "runtime": 1,
-  "file": "app-1.9.10.zip",
-  "notes": "보컬 분리 GPU 점검 강화",
-  "sha256": "124dd5e695a7375640a2aedabd94c6fb662f252a8453e654876e26a861f56f46",
+  "file": "app-1.9.11.zip",
+  "notes": "보컬 분리 GPU 계산 수정",
+  "sha256": "b7a2783973e2407135c6be8dec93192cd8efc8bfebc3e9ac2c3df5317db39cd6",
   "exe_url": "",
   "exe_sha256": ""
 }

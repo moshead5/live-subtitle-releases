@@ -149,13 +149,13 @@ DML_PACKAGE = (_HOST + "88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915
                "f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614", 25)
 _MODEL_HOST = "https://raw.githubusercontent.com/moshead5/live-subtitle-releases/main/models/"
 DML_MODEL_PARTS = [
-    (_MODEL_HOST + "htdemucs_core3.onnx.000", "adf38d079c46bc9583d9f189a3c5ac03d6f991cfe55d2e5cdd746b0d7df6ee7d", 90),
-    (_MODEL_HOST + "htdemucs_core3.onnx.001", "090547703e36c4ec072beb80c634383ecc5a41f8b2ec1b6509e7ff40c8ac0221", 84),
+    (_MODEL_HOST + "htdemucs_core4.onnx.000", "e68c1845eb7d6523fc16802d03729ff8daa2235936f78053e927c870d532693b", 90),
+    (_MODEL_HOST + "htdemucs_core4.onnx.001", "8b657b446f2b8ebab06435ebe8c4ac48ba491fa07e081d1d76d1c39893ab87d1", 84),
 ]
-DML_MODEL_SHA = "4868e4ab972400d34f0d89120aa6906cac0e9c522c335fd8abb9f392f59fc41b"
+DML_MODEL_SHA = "29114049e7c8a6c81531ba682826d3a2d6ed6a8a55b6899c2a4528c57fad905e"
 DML = ROOT / "directml-1.24.4"
-DML_MODEL = DML / "htdemucs_core3.onnx"  # 정규화는 CPU에서 하는 판(GPU에서 큰 평균 계산이 틀어져서)
-DML_OK, DML_BAD = ROOT / "dml_ok4.txt", ROOT / "dml_bad4.txt"
+DML_MODEL = DML / "htdemucs_core4.onnx"  # 정규화(GroupNorm 등)를 기본 연산으로 풀어 쓴 판(DirectML에서 틀어져서)
+DML_OK, DML_BAD = ROOT / "dml_ok5.txt", ROOT / "dml_bad5.txt"
 _session = None
 
 
