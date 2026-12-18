@@ -44,7 +44,7 @@ MODELS = {"빠름 (정확도 낮음)": "small", "보통 (추천)": "large-v3-tur
 FORMATS = {"자동": 0, "한 줄씩": 1, "2줄 묶음 (원문+번역)": 2, "3줄 묶음 (원문+발음+번역)": 3}
 TIMING = "small"  # 시간 확인용으로 함께 쓰는 모델
 LANGS = {"한국어": "ko", "영어": "en", "일본어": "ja", "자동": None}
-DEVICES = {"GPU 우선 (NVIDIA)": True, "CPU만": False}
+DEVICES = {"GPU 우선": True, "CPU만": False}
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v")
 PRESETS = {
     "기본": dict(color="#ffffff", outline_color="#101010", outline=7, box=False, bold=True, soft=False),
@@ -112,8 +112,10 @@ class Window(QMainWindow):
         self.busy = self.cancel = self.filling = False
         self.prefix = self.gpu_note = ""
         self.vocals = None                  # 이번에 뽑아 둔 목소리(16kHz). 다시 맞추기에 쓴다
+        self.opened = time.monotonic()
         self.whisper = {}                   # {(모델 이름, 장치): 모델}
-        self.designs, self.fast, self.volume = {}, True, 100
+        self.designs, self.fast, self.volume, self.no_dml = {}, True, 100, False
+        self.dml_wanted = False
         self.project = self.last_saved = self.recent_video = None
         self.has_saved_cues = False
         self.style_ = core.Style(font=ui.default_font())
@@ -229,11 +231,21 @@ class Window(QMainWindow):
                 QMessageBox.information(self, "업데이트 확인", f"최신 버전입니다. (v{VERSION})")
         else:
             self.update_info = info
+            if not info["full"] and not manual and self.untouched():
+                # 켠 직후 아직 아무것도 안 했다면, 물어보지 않고 바로 새 버전으로 다시 켠다
+                self.set_status(f"새 버전 v{info['version']}을 적용하는 중입니다. 잠시 뒤 다시 열립니다.", 0)
+                QTimer.singleShot(300, self.apply_update)
+                return
             head = (f"새 버전 v{info['version']}이 있습니다. 부품이 바뀌어 약 400MB를 받아야 합니다." if info["full"]
                     else f"새 버전 v{info['version']}을 받았습니다. 다시 시작하면 적용됩니다.")
             self.l_update.setText(f"{head}\n{str(info.get('notes', ''))[:300]}".strip())
             self.b_update.setText("받아서 설치" if info["full"] else "지금 다시 시작")
             self.banner.show()
+
+    def untouched(self):
+        return (time.monotonic() - self.opened < 120 and not self.busy and not self.video
+                and self.pages.currentIndex() == 0 and not self.t_lyrics.toPlainText().strip()
+                and not getattr(self, "jobs", None))
 
     def apply_update(self):
         if self.busy:
@@ -362,8 +374,8 @@ class Window(QMainWindow):
         head = QHBoxLayout()
         self.l_list = label("", "head")
         head.addWidget(self.l_list, 1)
-        self.b_review = self.button("다음 확인할 줄", self.next_review, "N")
-        self.b_ok = self.button("확인 완료", self.mark_ok, "고칠 것이 없으면 노란 표시만 지웁니다.")
+        self.b_review = self.button("다음 확인할 줄 (N)", self.next_review, "다음 노란 줄로 가서 1초 전부터 재생합니다.")
+        self.b_ok = self.button("확인 완료 (O)", self.mark_ok, "고칠 것이 없으면 노란 표시를 지우고 다음 노란 줄로 갑니다.")
         head.addWidget(self.b_review)
         head.addWidget(self.b_ok)
         right.addLayout(head)
@@ -666,6 +678,7 @@ class Window(QMainWindow):
             self.style_ = core.Style(**clean(d["style"]))
             self.fast = bool(d.get("fast", True))
             self.volume = max(0, min(100, int(d.get("volume", 100))))
+            self.no_dml = bool(d.get("no_dml", False))
             self.designs = {str(n): clean(x) for n, x in d.get("designs", {}).items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
@@ -673,7 +686,7 @@ class Window(QMainWindow):
     def save_settings(self):
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(json.dumps({"dark": self.dark, "style": asdict(self.style_), "fast": self.fast, "volume": self.volume,
+            SETTINGS.write_text(json.dumps({"dark": self.dark, "style": asdict(self.style_), "fast": self.fast, "volume": self.volume, "no_dml": self.no_dml,
                                             "designs": self.designs},
                                            ensure_ascii=False), encoding="utf-8")
         except OSError:
@@ -800,6 +813,7 @@ class Window(QMainWindow):
             files = sorted(AUTOSAVE.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
             for f in files[KEEP_PROJECTS:]:
                 f.unlink()
+                f.with_suffix(".vox.npy").unlink(missing_ok=True)
         except OSError:
             return None
         for f in files[:10]:
@@ -958,6 +972,7 @@ class Window(QMainWindow):
         def done(result):
             cues, used, self.vocals = result
             self.line.voice = core.peaks(self.vocals, 16000)
+            threading.Thread(target=core.save_vocals, args=(self.project, self.vocals), daemon=True).start()
             self.set_cues(cues, undoable=True)
             if not self.line.scale:
                 self.line.scale = self.line.span() / min(30.0, self.line.total)  # 30초씩 보이게
@@ -973,6 +988,16 @@ class Window(QMainWindow):
     def options(self):
         """설정 화면에서 고른 (모델, GPU 사용, 모든 줄 넣기). 필요하면 GPU 설치를 묻는다."""
         use_gpu, self.gpu_note = DEVICES[self.c_device.currentText()], ""
+        # 보컬 분리는 Windows의 DirectML로 하므로 NVIDIA가 아니어도 GPU를 쓸 수 있다
+        self.dml_wanted = use_gpu and sys.platform == "win32" and not os.environ.get("LSM_NO_DML")
+        if self.dml_wanted and not gpu.dml_installed() and not self.no_dml:
+            if QMessageBox.question(
+                    self, "보컬 분리 GPU", "보컬 분리도 그래픽카드로 하면 몇 배 빨라집니다.\n"
+                    "약 200MB를 한 번 내려받아야 합니다. 지금 받을까요?\n\n"
+                    "'아니요'를 누르면 앞으로는 묻지 않고 CPU로 합니다.") != QMessageBox.Yes:
+                self.no_dml = True
+                self.save_settings()
+        self.dml_wanted = self.dml_wanted and not self.no_dml
         if use_gpu and not gpu.available():
             use_gpu, self.gpu_note = False, " (NVIDIA GPU를 찾지 못함)"
         if use_gpu and not gpu.installed():
@@ -986,8 +1011,30 @@ class Window(QMainWindow):
         """(작업 스레드) 목소리만 뽑는다."""
         if use_gpu and not gpu.installed():
             gpu.install(lambda p: self.report(f"GPU 가속 파일 내려받는 중 {p:.0%}", p * 100))
+        session, where = None, ""
+        if self.dml_wanted:
+            try:
+                if not gpu.dml_installed():
+                    gpu.install_dml(lambda p: self.report(f"보컬 분리 GPU 파일 내려받는 중 {p:.0%}", p * 100))
+                self.report("보컬 분리 GPU 확인 중 (처음 한 번만)")
+                if gpu.dml_usable() and gpu.dml_checked():
+                    session, where = gpu.dml_session(), " (GPU)"
+            except Exception as e:  # GPU가 안 되면 조용히 CPU로 한다
+                gpu.log(f"[DirectML] {e}")
+                session = None
         self.report("소리 추출과 보컬 분리 준비 중 (처음 한 번은 AI 모델을 내려받습니다)")
-        return core.extract_vocals(video, lambda p: self.report(f"보컬 분리 중 {p:.0%}", p * 50), start, end)
+        try:
+            gpu_part = {"session": session} if session is not None else {}
+            return core.extract_vocals(video, lambda p: self.report(f"보컬 분리 중{where} {p:.0%}", p * 50),
+                                       start, end, **gpu_part)
+        except core.AppError:
+            raise
+        except Exception as e:
+            if session is None:
+                raise
+            gpu.log(f"[DirectML] 분리 중 실패, CPU로 다시 합니다: {e}")
+            gpu.DML_BAD.write_text("1")
+            return core.extract_vocals(video, lambda p: self.report(f"보컬 분리 중 {p:.0%}", p * 50), start, end)
 
     def produce(self, video, lines, lang, model, use_gpu, everything):
         """(작업 스레드) 영상 하나의 자막을 만든다: (자막들, 쓴 장치, 목소리)."""
@@ -1079,9 +1126,15 @@ class Window(QMainWindow):
         groups = [c.text.split("\n") for c in around]
         lang = core.lyric_language([g[0] for g in groups], LANGS[self.c_lang.currentText()])
         model, use_gpu, _ = self.options()
-        video, ready, shape = self.video, self.vocals, self.line.voice
+        video, ready, shape, project = self.video, self.vocals, self.line.voice, self.project
 
         def work():
+            nonlocal ready
+            if ready is None:
+                ready = core.load_vocals(project)
+                if ready is not None and abs(len(ready) / 16000 - self.line.total) > 2:
+                    ready = None  # 다른 영상의 것이거나 망가진 파일
+                self.vocals = ready
             if ready is not None:
                 clip = ready[int(a * 16000):int(b * 16000)]
             else:
@@ -1258,6 +1311,7 @@ class Window(QMainWindow):
             if project.is_file():  # 이 영상에서 편집하던 것이 있으면 한 벌 남겨 둔다
                 os.replace(project, project.with_suffix(".bak"))
             core.save_project(project, self.project_data(video, cues, lyrics, 0.0, core.peaks(vocals, 16000)))
+            core.save_vocals(project, vocals)
             srt = core.free_path(video.with_suffix(".srt"))
             core.write_srt(cues, srt)
             n = sum(bool(c.review) for c in cues)
@@ -1683,10 +1737,18 @@ class Window(QMainWindow):
             self.refresh(max(0, min(rows[0], len(self.cues) - 1)))
 
     def mark_ok(self):
+        rows = [r for r in self.rows() if self.cues[r].review]
+        if not rows or self.busy:
+            return
         self.snapshot()
-        for r in self.rows():
+        for r in rows:
             self.cues[r].review = ""
         self.refresh()
+        if any(c.review for c in self.cues):
+            self.next_review()
+        else:
+            self.player.pause()
+            self.set_status("확인할 줄을 모두 확인했습니다.", 100)
 
     def next_review(self):
         n = len(self.cues)
@@ -1694,7 +1756,7 @@ class Window(QMainWindow):
             r = (self.row() + k) % n
             if self.cues[r].review:
                 self.refresh(r)
-                self.seek(self.cues[r].start + 0.15)
+                self.replay()  # 바로 들어 보고 판단할 수 있게 1초 전부터 재생한다
                 return
 
     # ------------------------------------------------ 저장
@@ -1743,14 +1805,14 @@ class Window(QMainWindow):
             return False
         ctrl = bool(e.modifiers() & Qt.ControlModifier)
         # 한글 입력 상태에서도 같은 키로 동작하도록 실제 자판 위치도 본다
-        key = {0x54: Qt.Key_T, 0x59: Qt.Key_Y, 0x52: Qt.Key_R, 0x4E: Qt.Key_N, 0x5A: Qt.Key_Z}.get(
+        key = {0x54: Qt.Key_T, 0x59: Qt.Key_Y, 0x52: Qt.Key_R, 0x4E: Qt.Key_N, 0x4F: Qt.Key_O, 0x5A: Qt.Key_Z}.get(
             e.nativeVirtualKey() if sys.platform == "win32" else 0, e.key())
         if ctrl:
             act = {Qt.Key_Z: self.undo, Qt.Key_Left: lambda: self.nudge(-0.1),
                    Qt.Key_Right: lambda: self.nudge(0.1)}.get(key)
         else:
             act = {Qt.Key_Space: self.toggle_play, Qt.Key_T: self.tap, Qt.Key_Y: self.tap_end,
-                   Qt.Key_R: self.replay, Qt.Key_N: self.next_review, Qt.Key_Delete: self.delete,
+                   Qt.Key_R: self.replay, Qt.Key_N: self.next_review, Qt.Key_O: self.mark_ok, Qt.Key_Delete: self.delete,
                    Qt.Key_Left: lambda: self.seek(self.now() - 2),
                    Qt.Key_Right: lambda: self.seek(self.now() + 2)}.get(key)
         if not act:
@@ -1954,6 +2016,15 @@ def main():
             gpu.log(traceback.format_exc())
         finally:
             os._exit(code)
+    if len(sys.argv) == 2 and sys.argv[1] == "--dmlprobe":
+        try:
+            gpu.run_dml_probe()
+        except SystemExit as e:
+            os._exit(int(e.code or 0))
+        except Exception:
+            gpu.log(traceback.format_exc())
+            os._exit(1)
+        os._exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--selftest":
         selftest(sys.argv[2])
         os._exit(0)

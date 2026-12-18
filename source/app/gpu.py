@@ -139,3 +139,137 @@ def pick_compute(model):
 
 def remember(model, compute):
     (ROOT / f"gpu_ok_{model}.txt").write_text(compute)
+
+
+# ---------------------------------------------------------------- 보컬 분리 GPU (DirectML)
+# DirectML은 Windows에 들어 있는 GPU 기능이라 NVIDIA, AMD, Intel 그래픽카드에서 모두 돈다.
+# onnxruntime의 DirectML판(PyPI)과, 보컬 분리 모델(htdemucs)의 핵심부를 ONNX로 바꾼 파일을 받아 쓴다.
+DML_PACKAGE = (_HOST + "88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/"
+               "onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl",
+               "f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614", 25)
+_MODEL_HOST = "https://raw.githubusercontent.com/moshead5/live-subtitle-releases/main/models/"
+DML_MODEL_PARTS = [
+    (_MODEL_HOST + "htdemucs_core.onnx.000", "7c85176a1bc3063f6e069972471392e1439af5be0c9841839ac1e32581f2505c", 90),
+    (_MODEL_HOST + "htdemucs_core.onnx.001", "de35b91cd5a83d55fdc6d55511644ba5ea4353c731b6ae0f21774e90cd11a9b6", 84),
+]
+DML_MODEL_SHA = "1c0167bc9233ef10c56f6d27a015951129e4423ff5cecc8667bf23ff1aa6a8fc"
+DML = ROOT / "directml-1.24.4"
+DML_MODEL = DML / "htdemucs_core.onnx"
+DML_OK, DML_BAD = ROOT / "dml_ok.txt", ROOT / "dml_bad.txt"
+_session = None
+
+
+def dml_installed():
+    return (DML / "onnxruntime").is_dir() and DML_MODEL.is_file()
+
+
+def dml_usable():
+    """설치되어 있고, 이 PC에서 시험을 통과했거나 아직 시험 전이며, 실패한 적이 없는지."""
+    return sys.platform == "win32" and dml_installed() and not DML_BAD.is_file()
+
+
+def _fetch(url, sha, out, progress, done, total):
+    h = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=60) as r, open(out, "ab") as f:
+        while chunk := r.read(1 << 20):
+            f.write(chunk)
+            h.update(chunk)
+            done += len(chunk)
+            progress(min(1.0, done / total))
+    if h.hexdigest() != sha:
+        raise AppError("내려받은 GPU 파일이 손상되었습니다. 다시 시도하세요.")
+    return done
+
+
+def install_dml(progress):
+    """보컬 분리용 GPU 파일(약 200MB)을 받는다. 끝까지 성공했을 때만 설치된 것으로 친다."""
+    ROOT.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(ROOT).free < 1e9:
+        raise AppError("보컬 분리 GPU 파일을 설치하려면 C 드라이브에 1GB 이상의 여유 공간이 필요합니다.")
+    tmp, part = ROOT / "dml.part", ROOT / "dml_download.part"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    total = (DML_PACKAGE[2] + sum(p[2] for p in DML_MODEL_PARTS)) * 1e6
+    try:
+        part.unlink(missing_ok=True)
+        done = _fetch(DML_PACKAGE[0], DML_PACKAGE[1], part, progress, 0, total)
+        with zipfile.ZipFile(part) as z:
+            z.extractall(tmp, [n for n in z.namelist() if n.startswith("onnxruntime/")])
+        part.unlink()
+        model = tmp / DML_MODEL.name
+        for url, sha, _ in DML_MODEL_PARTS:
+            done = _fetch(url, sha, model, progress, done, total)
+        h = hashlib.sha256()
+        with open(model, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+        if h.hexdigest() != DML_MODEL_SHA:
+            raise AppError("내려받은 GPU 파일이 손상되었습니다. 다시 시도하세요.")
+        shutil.rmtree(DML, ignore_errors=True)
+        tmp.rename(DML)
+        DML_BAD.unlink(missing_ok=True)
+    except OSError as e:
+        raise AppError(f"보컬 분리 GPU 파일 설치에 실패했습니다. 인터넷 연결을 확인하세요.\n({e})") from e
+    finally:
+        part.unlink(missing_ok=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def dml_session():
+    """DirectML로 보컬 분리 모델을 연다. GPU에서 돌지 못하면 예외."""
+    global _session
+    if _session is None:
+        if str(DML) not in sys.path:
+            sys.path.insert(0, str(DML))
+        import onnxruntime as ort
+        if Path(ort.__file__).resolve().parent.parent != DML.resolve():
+            raise AppError("다른 onnxruntime이 이미 올라와 있어 DirectML을 쓸 수 없습니다.")
+        opts = ort.SessionOptions()
+        opts.enable_mem_pattern = False  # DirectML이 요구하는 설정
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.log_severity_level = 3
+        s = ort.InferenceSession(str(DML_MODEL), opts, providers=["DmlExecutionProvider"])
+        if s.get_providers()[0] != "DmlExecutionProvider":
+            raise AppError("DirectML을 쓸 수 없는 그래픽카드입니다.")
+        _session = s
+    return _session
+
+
+def run_dml_probe():
+    """자식 프로세스용: GPU로 한 조각을 분리해 CPU 결과와 같은지 본다. 다르면 종료 코드 3."""
+    import torch
+    import core
+    session = dml_session()
+    model = core.demucs_model()
+    m = model.models[0] if hasattr(model, "models") else model
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(1, 2, 44100 * 3, generator=g) * 0.2
+    with torch.no_grad():
+        want = m(x)
+        got = core.onnx_forward(m, session)(x)
+    err = float((want - got).abs().max()) / (float(want.abs().max()) + 1e-6)
+    log(f"[DirectML] 시험 오차 {err:.5f}")
+    sys.exit(0 if err < 0.02 else 3)
+
+
+def dml_checked():
+    """처음 한 번은 별도 프로세스에서 시험한다(드라이버 문제로 프로그램이 통째로 꺼질 수 있어서)."""
+    if DML_OK.is_file():
+        return True
+    if DML_BAD.is_file():
+        return False
+    base = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, sys.argv[0]]
+    try:
+        p = subprocess.run([*base, "--dmlprobe"], timeout=600, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        ok = p.returncode == 0
+        if not ok:
+            log(f"[DirectML] 시험 실패, 종료 코드 {p.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"[DirectML] {e}")
+        ok = False
+    try:
+        (DML_OK if ok else DML_BAD).write_text("1")
+    except OSError:
+        pass
+    return ok

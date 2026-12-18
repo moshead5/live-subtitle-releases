@@ -3,6 +3,7 @@ import difflib
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -128,7 +129,7 @@ def has_audio(video):
         return bool(f.streams.audio)
 
 
-def extract_vocals(video, progress, start=None, end=None, model=None):
+def extract_vocals(video, progress, start=None, end=None, model=None, session=None):
     """영상에서 목소리만 뽑아 16kHz로 돌려준다. start, end(초)를 주면 그 구간만.
 
     한 시간이 넘는 영상도 되도록, 소리는 메모리가 아니라 임시 파일에 두고 1분씩 처리한다.
@@ -143,30 +144,61 @@ def extract_vocals(video, progress, start=None, end=None, model=None):
             raise AppError("영상에 소리가 없거나 너무 짧습니다.")
         audio = np.memmap(src, np.int16, "r").reshape(-1, 2)
         with open(dst, "wb") as f:
-            for piece in separate_vocals(audio, progress, model):
+            for piece in separate_vocals(audio, progress, model, *([session] if session is not None else [])):
                 f.write((np.clip(piece.mean(0), -1, 1) * 32767).astype(np.int16).tobytes())
         del audio  # Windows는 열려 있는 파일을 지울 수 없다
         raw = ffmpeg(["-f", "s16le", "-ac", 1, "-ar", SR, "-i", dst, "-f", "f32le", "-ac", 1, "-ar", 16000, "-"])
     return np.frombuffer(raw, np.float32)
 
 
-def separate_vocals(audio, progress, model=None):
-    """반주와 관객 소리를 줄이고 보컬만 남긴다. audio: (길이, 2) int16. 1분씩 차례로 내놓는다."""
+def demucs_model():
+    from demucs.pretrained import get_model
+    return get_model("htdemucs").eval()
+
+
+def onnx_forward(m, session):
+    """htdemucs의 계산 대부분을 ONNX(GPU)로 하고, 주파수 변환만 CPU로 하는 forward."""
+    import torch
+    seg = int(m.segment * m.samplerate)
+
+    def forward(mix):
+        length = mix.shape[-1]
+        mix = torch.nn.functional.pad(mix, (0, seg - length))
+        z = m._spec(mix)
+        x, xt = session.run(None, {"mix": mix.numpy(), "mag": m._magnitude(z).numpy()})
+        y = m._ispec(m._mask(z, torch.from_numpy(x)), seg) + torch.from_numpy(xt)
+        return y[..., :length]
+    return forward
+
+
+def separate_vocals(audio, progress, model=None, session=None):
+    """반주와 관객 소리를 줄이고 보컬만 남긴다. audio: (길이, 2) int16. 1분씩 차례로 내놓는다.
+
+    session을 주면(DirectML) 그래픽카드로 계산한다.
+    """
     import torch
     from demucs.apply import apply_model
     if model is None:
-        from demucs.pretrained import get_model
-        model = get_model("htdemucs")
+        model = demucs_model()
     model.eval()
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if session is not None:
+        for m in getattr(model, "models", [model]):
+            m.forward = onnx_forward(m, session)
+        device = "cpu"
     n, size, ctx = len(audio), 60 * SR, 4 * SR
     scale = float(np.std(audio[::max(1, n // 2_000_000)].astype(np.float32))) + 1e-3
     k = model.sources.index("vocals")
     for s in range(0, n, size):
         lo, hi = max(0, s - ctx), min(n, s + size + ctx)
-        with torch.no_grad():
-            x = torch.from_numpy(audio[lo:hi].T.astype(np.float32) / scale)[None]
-            y = apply_model(model, x, device=device, split=True, overlap=0.1)[0, k]
+        keep = random.getstate()
+        random.seed(s)  # demucs가 조각마다 무작위로 밀어서 계산하는데, 매번 같은 결과가 나오게 고정한다
+        try:
+            with torch.no_grad():
+                x = torch.from_numpy(audio[lo:hi].T.astype(np.float32) / scale)[None]
+                y = apply_model(model, x, device=device, split=True, overlap=0.1)[0, k]
+        finally:
+            random.setstate(keep)
         e = min(n, s + size)
         progress(e / n)
         yield y[:, s - lo:e - lo].cpu().numpy() * (scale / 32768)
@@ -204,6 +236,7 @@ def transcribe(model, audio, lang, lines, progress):
     def listen(clip, hint):
         segments, _ = model.transcribe(
             clip, language=lang, word_timestamps=True, beam_size=5, hotwords=hint,
+            temperature=0.0,  # 무작위로 다시 듣지 않게 해서 매번 같은 결과가 나오게 한다
             condition_on_previous_text=False)  # 같은 구절을 무한 반복하는 오류 방지
         return [Word(w.word, w.start, w.end) for s in segments for w in s.words or []]
 
@@ -457,9 +490,49 @@ def cues_from_lyrics(words, groups_of_lines, fill=True):
     if not heard or not lyric:
         return []
 
-    # 같은 줄에 연속으로 대응된 글자들을 하나의 자막으로 묶는다
+    starts = np.array(starts)
+    path = align_path(heard, lyric, starts)
+    cues = cues_from_path(path, times, owner, lines, full, groups_of_lines)
+    # 가사에 한 번만 적힌 줄을 여러 번 부르면, 앞의 것은 '못 알아들은 소리'로 남는다.
+    # 남은 덩어리를 따로 가사에 맞춰 보고, 한 줄과 잘 맞으면 그 줄을 한 번 더 넣는다.
+    used = [any(c.start - 0.05 <= tm[0] and tm[1] <= c.end + 0.05 for c in cues) for tm in times]
+    run = []
+    for k, u in enumerate([*used, True]):
+        if not u:
+            run.append(k)
+            continue
+        if len(run) >= 4:
+            sub = [heard[i] for i in run]
+            extra = cues_from_path(align_path(sub, lyric, starts), [times[i] for i in run],
+                                   owner, lines, full, groups_of_lines)
+            cues += [c for c in extra if not c.review and c.hits >= 0.7 * c.size and c.size >= 3]
+        run = []
+    cues.sort(key=lambda c: c.start)
+    cues = drop_echoes(cues)
+
+    if not fill:
+        return cues
+    # 인식이 놓친 한두 줄은, 시간이 충분히 비어 있으면 채우고 확인 표시
+    filled = []
+    for c in cues:
+        if filled:
+            p = filled[-1]
+            miss = list(range(p.line + 1, c.line))
+            gap = c.start - p.end
+            if 1 <= len(miss) <= 2 and gap >= 1.2 * len(miss):
+                step = gap / len(miss)
+                for k, li in enumerate(miss):
+                    n = Cue(p.end + k * step, p.end + (k + 1) * step, full[li], "타이밍 추정")
+                    n.line = li
+                    filled.append(n)
+        filled.append(c)
+    return filled
+
+
+def cues_from_path(path, times, owner, lines, full, groups_of_lines):
+    """정렬 결과에서 같은 줄에 연속으로 대응된 글자들을 하나의 자막으로 묶는다."""
     groups, jumped = [], False
-    for (j, jp, cost), tm in zip(align_path(heard, lyric, np.array(starts)), times):
+    for (j, jp, cost), tm in zip(path, times):
         jumped |= jp
         if j is None:
             continue
@@ -495,25 +568,7 @@ def cues_from_lyrics(words, groups_of_lines, fill=True):
         cue.size = len(units(line))
         cue.hits = len(good)
         cues.append(cue)
-    cues = drop_echoes(cues)
-
-    if not fill:
-        return cues
-    # 인식이 놓친 한두 줄은, 시간이 충분히 비어 있으면 채우고 확인 표시
-    filled = []
-    for c in cues:
-        if filled:
-            p = filled[-1]
-            miss = list(range(p.line + 1, c.line))
-            gap = c.start - p.end
-            if 1 <= len(miss) <= 2 and gap >= 1.2 * len(miss):
-                step = gap / len(miss)
-                for k, li in enumerate(miss):
-                    n = Cue(p.end + k * step, p.end + (k + 1) * step, full[li], "타이밍 추정")
-                    n.line = li
-                    filled.append(n)
-        filled.append(c)
-    return filled
+    return cues
 
 
 def drop_echoes(cues):
@@ -707,25 +762,37 @@ def fit_starts(cues, vocals, sizes, top=None):
         options.append([(float(times[j]), FIT_ONSET * float(power[j]) + FIT_PAUSE * float(pause[j]) - float(far[j]) / soft)
                         for j in near]
                        + [(guesses[0], -0.2)])
+    def step(i, u, t):  # i-1번 줄이 u에, i번 줄이 t에 시작할 때 줄 길이가 얼마나 어울리는지
+        if t - u >= MIN_LEN:
+            return -FIT_LENGTH * abs(float(np.log(sung(u, t) / (rate * sizes[i - 1]))))
+        return -20.0  # 순서가 뒤집히는 조합은 다른 길이 없을 때만
+
     best = [[(score, -1) for _, score in options[0]]]
     for i in range(1, len(cues)):
         row = []
         for t, score in options[i]:
             top_v, top_j = -1e9, 0
             for j, ((u, _), (v, _)) in enumerate(zip(options[i - 1], best[-1])):
-                if t - u >= MIN_LEN:
-                    v -= FIT_LENGTH * abs(float(np.log(sung(u, t) / (rate * sizes[i - 1]))))
-                else:
-                    v -= 20  # 순서가 뒤집히는 조합은 다른 길이 없을 때만
+                v += step(i, u, t)
                 if v > top_v:
                     top_v, top_j = v, j
             row.append((top_v + score, top_j))
         best.append(row)
+    after = [[0.0] * len(o) for o in options]  # 이 줄 다음부터 끝까지 얻을 수 있는 가장 큰 점수
+    for i in range(len(cues) - 2, -1, -1):
+        for k, (u, _) in enumerate(options[i]):
+            after[i][k] = max(step(i + 1, u, t) + score + after[i + 1][m]
+                              for m, (t, score) in enumerate(options[i + 1]))
     j = max(range(len(best[-1])), key=lambda k: best[-1][k][0])
+    total = best[-1][j][0]
     for i in range(len(cues) - 1, -1, -1):
         c, t = cues[i], options[i][j][0]
         j = best[i][j][1]
-        if any(abs(g - t) > 1.0 for g in getattr(c, "alts", [])) and not c.review:
+        # 다른 모델이 1초 넘게 다른 곳을 들었고, 그쪽으로 맞춰도 점수가 거의 같을 때만 확인을 부탁한다
+        far = [g for g in getattr(c, "alts", []) if abs(g - t) > 1.0]
+        rival = max([v + after[i][k] for k, ((u, _), (v, _)) in enumerate(zip(options[i], best[i]))
+                     if any(abs(u - g) < 0.5 for g in far)] or [-1e9])
+        if far and not c.review and total - rival < FIT_DOUBT:
             c.review = "시작 시간 확인"
         c.start = max(0.0, t - 0.05)  # 자막은 0.12초에 걸쳐 나타나므로 조금 먼저 띄운다
         c.end = max(c.end, c.start + MIN_LEN)
@@ -735,7 +802,7 @@ def fit_starts(cues, vocals, sizes, top=None):
     return cues
 
 
-FIT_ONSET, FIT_LENGTH, FIT_PAUSE, FIT_REACH, FIT_SOFT = 2.0, 1.5, 3.0, 2.5, 1.5
+FIT_ONSET, FIT_LENGTH, FIT_PAUSE, FIT_REACH, FIT_SOFT, FIT_DOUBT = 2.0, 1.5, 3.0, 2.5, 1.5, 2.0
 
 
 def fit_ends(cues, vocals, top=None):
@@ -1212,6 +1279,25 @@ def project_path(folder, video):
     video = Path(video)
     key = f"{video.name.lower()}|{video.stat().st_size}"
     return Path(folder) / (hashlib.sha256(key.encode()).hexdigest()[:20] + ".json")
+
+
+def save_vocals(project, vocals):
+    """뽑아 둔 목소리를 작업 파일 옆에 둔다. 앱을 다시 켜도 '다시 맞추기'가 보컬 분리를 건너뛴다."""
+    path = Path(project).with_suffix(".vox.npy")
+    tmp = path.with_suffix(".tmp.npy")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(tmp, np.asarray(vocals, np.float16))
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def load_vocals(project):
+    try:
+        return np.load(Path(project).with_suffix(".vox.npy")).astype(np.float32)
+    except (OSError, ValueError):
+        return None
 
 
 def save_project(path, data):
