@@ -35,6 +35,7 @@ import numpy as np
 
 import core
 import gpu
+import songs
 import ui
 import updater
 from ui import fmt, parse
@@ -126,6 +127,7 @@ class Window(QMainWindow):
         self.pages.addWidget(self.build_setup())
         self.pages.addWidget(self.build_editor())
         self.pages.addWidget(self.build_batch())
+        self.pages.addWidget(self.build_live())
         root = QWidget()
         lay = QVBoxLayout(root)
         lay.setContentsMargins(14, 12, 14, 12)
@@ -142,6 +144,15 @@ class Window(QMainWindow):
         self.sink = QVideoSink(self)
         self.player.setVideoSink(self.sink)
         self.sink.videoFrameChanged.connect(self.view.set_frame)
+        self.live_player = QMediaPlayer(self)  # 라이브 나누기 화면의 미리보기
+        self.live_audio = QAudioOutput(self)
+        self.live_audio.setVolume((self.volume / 100) ** 2)
+        self.live_player.setAudioOutput(self.live_audio)
+        self.live_sink = QVideoSink(self)
+        self.live_player.setVideoSink(self.live_sink)
+        self.live_sink.videoFrameChanged.connect(self.live_view.set_frame)
+        self.live_player.positionChanged.connect(self.on_live_position)
+        self.live_player.playbackStateChanged.connect(lambda *_: self.update_buttons())
         self.player.durationChanged.connect(self.on_duration)
         self.player.playbackStateChanged.connect(self.on_state)
         self.player.errorOccurred.connect(lambda *_: self.player_error())
@@ -188,6 +199,8 @@ class Window(QMainWindow):
         row.addWidget(self.b_version)
         self.b_batch = self.button("여러 곡 작업", self.show_batch)
         row.addWidget(self.b_batch)
+        self.b_live = self.button("라이브 나누기", self.show_live, "라이브 풀영상에서 노래 부분만 곡마다 잘라 냅니다.")
+        row.addWidget(self.b_live)
         self.b_theme = self.button("", self.toggle_theme)
         row.addWidget(self.b_page)
         row.addWidget(self.b_theme)
@@ -773,9 +786,11 @@ class Window(QMainWindow):
         self.b_srt_in.setEnabled(idle and bool(self.video))
         self.b_make.setEnabled(idle and bool(self.video) and bool(self.t_lyrics.toPlainText().strip()))
         page = self.pages.currentIndex()
-        self.b_page.setEnabled(page == 2 or bool(self.video) and (has or page == 1))
-        self.b_page.setText("가사 입력으로" if page == 1 or page == 2 and not has else "편집으로")
+        self.b_page.setEnabled(page >= 2 or bool(self.video) and (has or page == 1))
+        self.b_page.setText("가사 입력으로" if page == 1 or page >= 2 and not has else "편집으로")
         self.b_batch.setEnabled(page != 2)
+        self.b_live.setEnabled(page != 3)
+        self.update_live_buttons()
         r = self.t_jobs.currentRow()
         picked = 0 <= r < len(self.jobs)
         self.b_job_add.setEnabled(idle)
@@ -958,14 +973,21 @@ class Window(QMainWindow):
 
     def toggle_page(self):
         self.player.pause()
+        self.live_player.pause()
         page = self.pages.currentIndex()
-        self.pages.setCurrentIndex(1 if page == 0 or page == 2 and self.cues else 0)
+        self.pages.setCurrentIndex(1 if page == 0 or page >= 2 and self.cues else 0)
         self.update_buttons()
 
     def show_batch(self):
         self.player.pause()
+        self.live_player.pause()
         self.pages.setCurrentIndex(2)
         self.refresh_jobs()
+
+    def show_live(self):
+        self.player.pause()
+        self.pages.setCurrentIndex(3)
+        self.update_buttons()
 
     def load_srt(self):
         path, _ = QFileDialog.getOpenFileName(self, "SRT 불러오기", str(self.video.parent), "SRT 자막 (*.srt)")
@@ -1192,6 +1214,278 @@ class Window(QMainWindow):
         self.start(work, done)
 
     # ------------------------------------------------ 여러 곡 작업
+
+    # ------------------------------------------------ 라이브 나누기
+
+    def build_live(self):
+        self.live_video, self.live_songs = None, []
+        left = QVBoxLayout()
+        top = QHBoxLayout()
+        top.addWidget(label("라이브 나누기", "head"))
+        self.l_live = label("", "dim")
+        top.addWidget(self.l_live, 1)
+        self.b_live_open = self.button("영상 선택", self.open_live)
+        top.addWidget(self.b_live_open)
+        left.addLayout(top)
+        tip = label("라이브 풀영상에서 노래 부분을 찾아 곡마다 나눕니다. 부른 가사를 알아듣고 무료 가사 데이터베이스(LRCLIB)에서 "
+                    "곡 제목을 찾습니다. 오른쪽에 곡 목록(세트리스트)을 붙여 넣으면 훨씬 잘 찾습니다. "
+                    "시작, 끝, 제목은 두 번 눌러 고칠 수 있습니다.", "dim")
+        tip.setWordWrap(True)
+        left.addWidget(tip)
+        self.t_live = QTableWidget(0, 6)
+        self.t_live.setHorizontalHeaderLabels(["", "시작", "끝", "길이", "제목", "확인"])
+        h = self.t_live.horizontalHeader()
+        h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        h.setSectionResizeMode(4, QHeaderView.Stretch)
+        for c, w in ((0, 34), (1, 86), (2, 86), (3, 60), (5, 150)):
+            self.t_live.setColumnWidth(c, w)
+        self.t_live.verticalHeader().hide()
+        self.t_live.setShowGrid(False)
+        self.t_live.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.t_live.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.t_live.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.t_live.itemChanged.connect(self.on_live_edit)
+        self.t_live.itemSelectionChanged.connect(self.on_live_pick)
+        left.addWidget(self.t_live, 1)
+        row = QHBoxLayout()
+        self.b_live_find = self.button("노래 찾기", self.find_live, name="primary")
+        self.b_live_del = self.button("목록에서 빼기", self.live_remove, "노래가 아닌 부분이면 뺍니다.")
+        self.b_live_join = self.button("다음 곡과 합치기", self.live_join, "한 곡이 둘로 나뉘었으면 합칩니다.")
+        for b in (self.b_live_find, self.b_live_del, self.b_live_join):
+            row.addWidget(b)
+        row.addStretch(1)
+        left.addLayout(row)
+
+        right = QVBoxLayout()
+        self.live_view = ui.VideoView()
+        self.live_view.setMinimumHeight(180)
+        right.addWidget(self.live_view, 3)
+        ctl = QHBoxLayout()
+        self.b_live_play = self.button("재생", self.live_play_toggle)
+        self.b_live_head = self.button("곡 처음부터", lambda: self.live_seek(0), "고른 곡의 시작 5초 전부터 재생합니다.")
+        self.b_live_tail = self.button("곡 끝부분", lambda: self.live_seek(1), "고른 곡이 끝나기 15초 전부터 재생합니다.")
+        self.l_live_time = label("", "dim")
+        for b in (self.b_live_play, self.b_live_head, self.b_live_tail):
+            ctl.addWidget(b)
+        ctl.addWidget(self.l_live_time, 1)
+        right.addLayout(ctl)
+        right.addWidget(label("곡 목록 (있으면 붙여 넣기)", "head"))
+        self.t_setlist = QPlainTextEdit()
+        self.t_setlist.setPlaceholderText("한 줄에 한 곡. 예:\n夜に駆ける / YOASOBI\n花の塔 - さユり\n\n"
+                                          "방송 설명이나 댓글의 세트리스트를 그대로 붙여 넣어도 됩니다.")
+        right.addWidget(self.t_setlist, 2)
+        self.b_live_save = self.button("곡마다 영상 저장", self.save_live, name="primary")
+        self.b_live_send = self.button("저장한 곡을 '여러 곡 작업'으로 보내기", self.send_live,
+                                       "잘라 낸 곡 영상을 찾은 가사와 함께 여러 곡 작업 목록에 넣습니다.")
+        right.addWidget(self.b_live_save)
+        right.addWidget(self.b_live_send)
+        page = QWidget()
+        lay = QHBoxLayout(page)
+        lay.setContentsMargins(0, 6, 0, 6)
+        lay.addWidget(panel(left), 3)
+        lay.addWidget(panel(right), 2)
+        self.live_saved = []
+        return page
+
+    def update_live_buttons(self):
+        if not hasattr(self, "b_live_find"):
+            return
+        idle, r = not self.busy, self.t_live.currentRow()
+        picked = 0 <= r < len(self.live_songs)
+        self.b_live_open.setEnabled(idle)
+        self.b_live_find.setEnabled(idle and bool(self.live_video))
+        self.b_live_del.setEnabled(idle and picked)
+        self.b_live_join.setEnabled(idle and 0 <= r < len(self.live_songs) - 1)
+        self.b_live_save.setEnabled(idle and bool(self.live_songs))
+        self.b_live_send.setEnabled(idle and bool(self.live_saved))
+        self.t_live.setEnabled(idle)
+        for b in (self.b_live_head, self.b_live_tail):
+            b.setEnabled(picked)
+        self.b_live_play.setEnabled(bool(self.live_video))
+        self.b_live_play.setText("멈춤" if self.live_player.playbackState() == QMediaPlayer.PlayingState else "재생")
+
+    def open_live(self, path=None):
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "라이브 영상 선택", "", f"영상 ({' '.join('*' + e for e in VIDEO_EXT)});;모든 파일 (*)")
+        if not path:
+            return
+        self.live_video, self.live_songs, self.live_saved = Path(path), [], []
+        self.l_live.setText(self.live_video.name)
+        self.live_player.setSource(QUrl.fromLocalFile(str(self.live_video)))
+        self.refresh_live()
+        self.set_status("'노래 찾기'를 누르세요. 1시간짜리 영상이면 몇 분 걸립니다.", 0)
+
+    def refresh_live(self, select=None):
+        if select is None:
+            select = self.t_live.currentRow()
+        self.t_live.blockSignals(True)
+        self.t_live.setRowCount(len(self.live_songs))
+        warn, warn_text = QColor(self.colors["review"]), QColor(self.colors["review_text"])
+        for i, s in enumerate(self.live_songs):
+            title = s.title + (f" / {s.artist}" if s.artist else "")
+            check = s.note or (f"가사 일치 {s.score:.0%}" if s.score else "")
+            for c, v in enumerate((str(i + 1), fmt(s.start), fmt(s.end), fmt(s.end - s.start)[:-3], title, check)):
+                item = QTableWidgetItem(v)
+                item.setToolTip(v if c != 5 else (s.heard[:300] or v))
+                if c in (0, 3, 5):
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if s.note or not s.title:
+                    item.setBackground(warn)
+                    item.setForeground(warn_text)
+                self.t_live.setItem(i, c, item)
+        self.t_live.blockSignals(False)
+        if self.live_songs:
+            self.t_live.selectRow(max(0, min(select, len(self.live_songs) - 1)))
+        self.update_buttons()
+
+    def on_live_edit(self, item):
+        r, c = item.row(), item.column()
+        if not 0 <= r < len(self.live_songs):
+            return
+        s, text = self.live_songs[r], item.text().strip()
+        if c in (1, 2):
+            t = parse(text)
+            if t is not None:
+                if c == 1:
+                    s.start = max(0.0, min(t, s.end - 1))
+                else:
+                    s.end = max(t, s.start + 1)
+        elif c == 4:
+            s.title, s.artist = (text.rsplit(" / ", 1) + [""])[:2] if " / " in text else (text, "")
+            s.note = "" if text else s.note
+        self.live_saved = []
+        QTimer.singleShot(0, lambda: self.refresh_live(r))
+
+    def on_live_pick(self):
+        r = self.t_live.currentRow()
+        if 0 <= r < len(self.live_songs) and self.live_player.playbackState() != QMediaPlayer.PlayingState:
+            self.live_player.setPosition(int(self.live_songs[r].start * 1000))  # 고른 곡의 첫 장면을 보여 준다
+        self.update_buttons()
+
+    def live_remove(self):
+        r = self.t_live.currentRow()
+        if 0 <= r < len(self.live_songs):
+            del self.live_songs[r]
+            self.live_saved = []
+            self.refresh_live(r)
+
+    def live_join(self):
+        r = self.t_live.currentRow()
+        if 0 <= r < len(self.live_songs) - 1:
+            a, b = self.live_songs[r], self.live_songs.pop(r + 1)
+            a.end = max(a.end, b.end)
+            if not a.title:
+                a.title, a.artist, a.score, a.lyrics, a.note = b.title, b.artist, b.score, b.lyrics, b.note
+            self.live_saved = []
+            self.refresh_live(r)
+
+    def live_seek(self, where):
+        r = self.t_live.currentRow()
+        if 0 <= r < len(self.live_songs):
+            s = self.live_songs[r]
+            t = max(0.0, s.start - 5) if where == 0 else max(s.start, s.end - 15)
+            self.live_player.setPosition(int(t * 1000))
+            self.live_player.play()
+
+    def live_play_toggle(self):
+        if self.live_player.playbackState() == QMediaPlayer.PlayingState:
+            self.live_player.pause()
+        else:
+            self.live_player.play()
+
+    def on_live_position(self, ms):
+        total = self.live_player.duration() / 1000
+        self.l_live_time.setText(f"{fmt(ms / 1000)[:-3]} / {fmt(total)[:-3]}" if total else "")
+
+    def find_live(self):
+        if self.busy or not self.live_video:
+            return
+        self.live_player.pause()
+        video, setlist = self.live_video, songs.parse_setlist(self.t_setlist.toPlainText())
+        model, use_gpu, _ = self.options()
+
+        def work():
+            self.report("노래 부분 찾는 중 (처음 한 번은 모델을 내려받습니다)", 0)
+            songs.load_model()
+            prob, level = songs.music_curve(video, lambda p: self.report(f"노래 부분 찾는 중 {p:.0%}", p * 30))
+            found = [songs.Song(a, b) for a, b in songs.find_songs(prob, level)]
+            for k, song in enumerate(found):
+                self.prefix = f"[{k + 1}/{len(found)}번째 곡] "
+                a = song.start + min(20.0, (song.end - song.start) * 0.1)  # 앞의 전주는 건너뛴다
+                vocals = self.get_vocals(video, use_gpu, a, min(song.end, a + 150))
+                song.heard, _, _ = self.with_whisper(model, use_gpu, lambda m, where: songs.hear(m, vocals))
+            self.prefix = ""
+            songs.identify(found, setlist, lambda t: self.report(t, 95))
+            merged = []
+            for song in found:  # 같은 곡이 둘로 나뉘었으면 합친다
+                if merged and song.title and song.title == merged[-1].title and song.start - merged[-1].end < 30:
+                    merged[-1].end = song.end
+                else:
+                    merged.append(song)
+            return merged
+
+        def done(found):
+            self.live_songs, self.live_saved = found, []
+            self.refresh_live(0)
+            n = sum(bool(s.title) for s in found)
+            self.set_status(f"노래 {len(found)}곡을 찾았고, 그중 {n}곡의 제목을 찾았습니다. 노란 줄은 들어 보고 고쳐 주세요."
+                            if found else "노래 부분을 찾지 못했습니다.", 100)
+        self.start(work, done)
+
+    def save_live(self):
+        if self.busy or not self.live_songs:
+            return
+        self.live_player.pause()
+        video, fast = self.live_video, self.fast
+        folder = core.free_path(video.parent / f"{video.stem} 노래")
+        items = [(i, s) for i, s in enumerate(self.live_songs)]
+
+        def work():
+            folder.mkdir(parents=True)
+            try:
+                return save_all()
+            except BaseException:
+                if not any(folder.iterdir()):
+                    folder.rmdir()  # 하나도 못 만들었으면 빈 폴더를 남기지 않는다
+                raise
+
+        def save_all():
+            out, chapters = [], []
+            for n, (i, s) in enumerate(items):
+                name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", s.title or "노래").strip(" .")[:60] or "노래"
+                path = folder / f"{i + 1:02d} {name}.mp4"
+                core.cut(video, s.start, s.end, path,
+                         lambda p: self.report(f"{n + 1}/{len(items)}번째 곡 저장 중 {p:.0%}",
+                                               (n + p) / len(items) * 100), fast)
+                out.append((path, s))
+                chapters.append(f"{fmt(s.start)[:-3]} {s.title or '노래'}" + (f" / {s.artist}" if s.artist else ""))
+            (folder / "곡 목록.txt").write_text("\n".join(chapters) + "\n", encoding="utf-8")
+            return out
+
+        def done(out):
+            self.live_saved = out
+            self.update_buttons()
+            self.set_status(f"{len(out)}곡을 저장했습니다: {folder}", 100)
+            box = QMessageBox(QMessageBox.Information, "저장 완료",
+                              f"{len(out)}곡을 저장했습니다.\n{folder}\n\n'곡 목록.txt'에 시작 시간과 제목을 적어 두었습니다"
+                              " (유튜브 챕터로 쓸 수 있습니다).", QMessageBox.Ok, self)
+            opener = box.addButton("폴더 열기", QMessageBox.ActionRole)
+            box.exec()
+            if box.clickedButton() is opener:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        self.start(work, done)
+
+    def send_live(self):
+        paths = [str(p) for p, _ in self.live_saved]
+        before = len(self.jobs)
+        self.add_jobs(paths)
+        lyrics = {str(p): s.lyrics for p, s in self.live_saved}
+        for j in self.jobs[before:]:
+            if not j["lyrics"] and lyrics.get(str(j["video"])):
+                j["lyrics"] = lyrics[str(j["video"])]
+        self.show_batch()
+        self.set_status("가사를 찾은 곡은 원문 가사가 들어가 있습니다. 발음, 번역이 필요하면 덧붙이세요.", 0)
 
     def build_batch(self):
         left = QVBoxLayout()
@@ -1428,6 +1722,8 @@ class Window(QMainWindow):
     def set_volume(self, v):
         """슬라이더 값을 귀에 자연스러운 크기로 바꾼다."""
         self.audio.setVolume((v / 100) ** 2)
+        if hasattr(self, "live_audio"):
+            self.live_audio.setVolume((v / 100) ** 2)
         if v != self.volume:
             self.volume = v
             self.save_settings()

@@ -1251,6 +1251,37 @@ def burn(video, cues, out, style, progress=lambda p: None, fast=False):
     return "CPU"
 
 
+def cut(video, start, end, out, progress=lambda p: None, fast=False):
+    """영상의 start~end초를 잘라 저장한다(정확히 자르려고 다시 인코딩). 쓴 인코더 이름을 돌려준다."""
+    name = find_encoder() if fast else ""
+    tries = ([(ENCODERS[name], name)] if name else []) + [(CPU_ENCODER, "CPU")]
+    for codec, used in tries:
+        part = Path(out).with_name(Path(out).stem + ".part.mp4")
+        _partial.add(part)
+        try:
+            with start_ffmpeg(["-progress", "pipe:1", "-ss", f"{start:.3f}", "-i", Path(video).resolve(),
+                               "-t", f"{end - start:.3f}", "-map", "0:v:0?", "-map", "0:a?",
+                               "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", *codec, "-pix_fmt", "yuv420p",
+                               "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", part],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+                with p.stdout:
+                    for line in p.stdout:
+                        if m := re.match(rb"out_time_us=(\d+)", line):
+                            progress(min(1.0, int(m[1]) / 1e6 / max(end - start, 1)))
+                code = p.wait()
+            if code:
+                raise AppError("영상을 자르지 못했습니다.")
+            os.replace(part, out)
+            return used
+        except AppError:
+            if used == "CPU":
+                raise
+        finally:
+            Path(part).unlink(missing_ok=True)
+            _partial.discard(part)
+    return ""
+
+
 def free_path(path):
     """이미 있는 파일을 덮어쓰지 않도록 비어 있는 이름을 고른다."""
     path, n = Path(path), 2

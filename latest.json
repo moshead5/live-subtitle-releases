@@ -1,9 +1,9 @@
 {
-  "version": "1.9.14",
+  "version": "1.10.0",
   "runtime": 1,
-  "file": "app-1.9.14.zip",
-  "notes": "디자인에 '줄별 색' 추가: 원문, 발음 줄의 글자색과 테두리색을 따로 정할 수 있음",
-  "sha256": "d32ecbf65fb40db3507b8172a5602dcaa9e1d84ddcd3885b05a2c948fae0cca4",
+  "file": "app-1.10.0.zip",
+  "notes": "새 기능 '라이브 나누기': 라이브 풀영상에서 노래 부분을 찾아 곡마다 자르고, 가사로 곡 제목을 찾아 붙임",
+  "sha256": "c601efa6e7be76d788f820ec22d78d2bcade95daa2c784a2cce65c501962f95d",
   "exe_url": "",
   "exe_sha256": ""
 }
