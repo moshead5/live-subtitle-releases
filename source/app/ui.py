@@ -39,8 +39,8 @@ QPushButton:focus {{ border-color: {accent}; }}
 QPushButton#primary {{ background: {accent}; border-color: {accent}; color: {on_accent}; font-weight: 700; padding: 8px 18px; }}
 QPushButton#primary:disabled {{ background: {field}; border-color: {line}; color: {dim}; }}
 QPushButton:checked {{ border-color: {accent}; }}
-QPlainTextEdit, QLineEdit, QComboBox, QSpinBox {{ background: {field}; border: 1px solid {line}; border-radius: 6px; padding: 5px 7px; selection-background-color: {accent}; selection-color: {on_accent}; }}
-QPlainTextEdit:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {accent}; }}
+QPlainTextEdit, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ background: {field}; border: 1px solid {line}; border-radius: 6px; padding: 5px 7px; selection-background-color: {accent}; selection-color: {on_accent}; }}
+QPlainTextEdit:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {accent}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox::down-arrow {{ image: url("{res}/arrow.png"); width: 12px; height: 12px; }}
 QComboBox QAbstractItemView {{ background: {panel}; border: 1px solid {line}; selection-background-color: {select}; selection-color: {text}; }}
@@ -108,34 +108,45 @@ def render_text(*args):
 def shape_text(text, st, width, size_px, s, ratio):
     """글자를 윤곽선으로 바꾼다. 글꼴을 쓰므로 화면 스레드에서만 부른다(두 곳에서 글꼴을 같이 만지지 않게)."""
     h = core.font_px(size_px, st) * s
+    shift = {"orig": st.orig_y, "pron": st.pron_y, "main": 0.0}
     rows = []
-    for raw, k, colors in zip(text.split("\n"), core.line_scales(text, st), core.line_colors(text, st)):
+    for raw, k, colors, role in zip(text.split("\n"), core.line_scales(text, st), core.line_colors(text, st),
+                                    core.line_roles(text)):
         font = make_font(st, h * k)
         fm = QFontMetricsF(font)
-        rows += [(t, font, fm, h * k, colors) for t in wrap(raw, fm, width * .86)]
-    total = sum(x[3] for x in rows)
-    widest = max(fm.horizontalAdvance(t) for t, _, fm, _, _ in rows)
+        dy = size_px[1] * s * shift[role] / 100  # 이 줄만 위로 올리는 만큼(화면 픽셀)
+        rows += [(t, font, fm, h * k, colors, dy, role) for t in wrap(raw, fm, width * .86)]
+    base = sum(x[3] for x in rows)  # 따로 올리지 않았을 때의 높이. 아래쪽 끝(번역 줄)이 기준이다
+    widest = max(fm.horizontalAdvance(t) for t, _, fm, *_ in rows)
     pad = math.ceil(h * (.3 + st.outline / 100 + core.SOFT * 2)) + 2
-    paths, y = [], pad
-    for t, font, fm, lh, colors in rows:
+    y, tops = 0.0, []
+    for row in rows:
+        tops.append(y - row[5])
+        y += row[3]
+    up = max(0.0, -min(tops))                                       # 위로 넘친 만큼
+    down = max(0.0, max(t + r[3] for t, r in zip(tops, rows)) - base)  # 아래로 넘친 만큼
+    paths, roles = [], []
+    for (t, font, fm, lh, colors, dy, role), top in zip(rows, tops):
         path = QPainterPath()
-        path.addText(QPointF(pad + (widest - fm.horizontalAdvance(t)) / 2, y + fm.ascent()), font, t)
+        path.addText(QPointF(pad + (widest - fm.horizontalAdvance(t)) / 2, pad + up + top + fm.ascent()), font, t)
         paths.append((path, lh, colors))
-        y += lh
-    return paths, st, pad, widest, total, h, ratio
+        roles.append((role, pad + up + top, lh))
+    return paths, st, pad, widest, base + up, h, ratio, down, roles
 
 
-def paint_text(paths, st, pad, widest, total, h, ratio):
-    """윤곽선에 테두리와 색을 입힌다. 오래 걸리지만 글꼴을 쓰지 않아 다른 스레드에서 불러도 된다."""
-    image = QImage(max(1, math.ceil((widest + pad * 2) * ratio)), max(1, math.ceil((total + pad * 2) * ratio)),
+def paint_text(paths, st, pad, widest, total, h, ratio, down=0.0, roles=()):
+    """윤곽선에 테두리와 색을 입힌다. 오래 걸리지만 글꼴을 쓰지 않아 다른 스레드에서 불러도 된다.
+    total은 기준선(번역 줄 아래 끝)까지의 높이, down은 그보다 아래로 내려간 줄의 높이."""
+    image = QImage(max(1, math.ceil((widest + pad * 2) * ratio)), max(1, math.ceil((total + down + pad * 2) * ratio)),
                    QImage.Format_ARGB32_Premultiplied)
     image.setDevicePixelRatio(ratio)
     image.fill(0)
     p = QPainter(image)
     p.setRenderHint(QPainter.Antialiasing)
-    if st.box:
+    if st.box:  # 상자는 줄을 따로 올리기 전 자리에 그린다(저장되는 영상과 같게)
         e = h * .22
-        p.fillRect(QRectF(pad - e, pad - e, widest + e * 2, total + e * 2), QColor(0, 0, 0, 153))
+        base = sum(lh for _, _, lh in roles) if roles else total
+        p.fillRect(QRectF(pad - e, pad + total - base - e, widest + e * 2, base + e * 2), QColor(0, 0, 0, 153))
     for path, lh, (_, line) in paths:
         o = lh * st.outline / 100
         if o and not st.box:
@@ -148,7 +159,7 @@ def paint_text(paths, st, pad, widest, total, h, ratio):
     for path, _, (fill, _) in paths:
         p.fillPath(path, QColor(fill))
     p.end()
-    return image, pad, widest, total
+    return image, pad, widest, total, list(roles)
 
 
 def stroke(p, path, color, o, lh, soft):
@@ -171,6 +182,7 @@ def stroke(p, path, color, o, lh, soft):
 class VideoView(QWidget):
     """영상 위에 저장될 모습 그대로 자막을 그린다. 자막을 끌면 높이가 바뀐다."""
     margin_changed = Signal(float)
+    line_moved = Signal(str, float)  # "orig"/"pron", 새 높이(%)
     clicked = Signal()
 
     def __init__(self):
@@ -183,6 +195,7 @@ class VideoView(QWidget):
         self.style_ = core.Style()
         self.message = ""
         self.text_rect = QRectF()
+        self.role_rects = []
         self.drag = None
         self.cache = {}              # 그려 둔 자막. 테두리 그리기가 무거워 한 번만 그린다
         self.cache_lock = threading.Lock()
@@ -218,6 +231,7 @@ class VideoView(QWidget):
         st = self.style_
         return (text, round(r.width()), round(s, 4), self.devicePixelRatioF(), st.font, st.size, st.px, st.bold, st.color,
                 st.outline_color, st.outline, st.box, st.soft, st.orig, st.pron, st.orig_px, st.pron_px,
+                st.orig_y, st.pron_y,
                 st.orig_color, st.orig_outline, st.pron_color, st.pron_outline)
 
     def prepared(self, text, r, s):
@@ -253,24 +267,42 @@ class VideoView(QWidget):
         if got is None:
             got = render_text(self.text, replace(self.style_), r.width(), self.size_px, s, self.devicePixelRatioF())
             self.remember(key, got)
-        image, pad, w, h = got
+        image, pad, w, h, roles = got
         top = r.bottom() - r.height() * self.style_.margin / 100 - h
         self.text_rect = QRectF(r.center().x() - w / 2, top, w, h)
+        # 줄 역할마다 화면에서 차지하는 칸. Ctrl을 누르고 끌면 원문/발음 줄만 따로 올리고 내린다
+        self.role_rects = [(role, QRectF(self.text_rect.x(), top - pad + y, w, lh)) for role, y, lh in roles]
         p.drawImage(QPointF(self.text_rect.x() - pad, top - pad), image)
 
+    def role_at(self, pos):
+        for role, rect in self.role_rects:
+            if role in ("orig", "pron") and rect.adjusted(-8, 0, 8, 0).contains(pos):
+                return role
+        return None
+
+    def over_text(self, pos):
+        return (self.text_rect.adjusted(-8, -8, 8, 8).contains(pos)
+                or any(r.adjusted(-8, 0, 8, 0).contains(pos) for _, r in self.role_rects))
+
     def mousePressEvent(self, e):
-        if self.text_rect.adjusted(-8, -8, 8, 8).contains(e.position()):
-            self.drag = (e.position().y(), self.style_.margin)
+        role = self.role_at(e.position()) if e.modifiers() & Qt.ControlModifier else None
+        if role:
+            self.drag = (e.position().y(), getattr(self.style_, role + "_y"), role)
+        elif self.over_text(e.position()):
+            self.drag = (e.position().y(), self.style_.margin, None)
         else:
             self.clicked.emit()
 
     def mouseMoveEvent(self, e):
-        over = self.drag or self.text_rect.adjusted(-8, -8, 8, 8).contains(e.position())
+        over = self.drag or self.over_text(e.position())
         self.setCursor(Qt.SizeVerCursor if over else Qt.ArrowCursor)
         if self.drag:
             r, _ = self.video_rect()
             m = self.drag[1] + (self.drag[0] - e.position().y()) / r.height() * 100
-            self.margin_changed.emit(max(0.0, min(90.0, round(m, 1))))
+            if self.drag[2]:
+                self.line_moved.emit(self.drag[2], max(-50.0, min(50.0, round(m, 1))))
+            else:
+                self.margin_changed.emit(max(0.0, min(90.0, round(m, 1))))
 
     def mouseReleaseEvent(self, _):
         self.drag = None

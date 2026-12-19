@@ -1182,6 +1182,8 @@ class Style:
     pron: int = 55            # 번역 대비 발음 크기 %
     orig_px: int = 0          # px 단위일 때 원문 줄 크기(영상 픽셀). 0이면 위의 % 비율을 따른다
     pron_px: int = 0          # px 단위일 때 발음 줄 크기
+    orig_y: float = 0.0       # 원문 줄만 위로 더 올리는 높이(영상 높이 %, 0.1 단위, 음수면 아래로)
+    pron_y: float = 0.0       # 발음 줄만 위로 더 올리는 높이
     # 원문/발음 줄의 글자색과 테두리색. 비어 있으면 위의 color, outline_color를 따른다
     orig_color: str = ""
     orig_outline: str = ""
@@ -1232,12 +1234,40 @@ def write_ass(cues, path, size, style):
         cs = round(x * 100)
         return f"{cs // 360000}:{cs // 6000 % 60:02}:{cs // 100 % 60:02}.{cs % 100:02}"
 
-    def esc(s):
+    def esc(s, show=None):
+        """show가 있으면 그 역할의 줄만 보이게 하고 나머지는 투명하게 둔다(줄 배치는 그대로)."""
         s = s.replace("\\", "＼").replace("{", "(").replace("}", ")")
-        return "\\N".join(
-            f"{{\\fs{fs * k:.1f}\\bord{fs * k * style.outline / 100:.1f}"
-            f"\\blur{fs * k * SOFT if style.soft else 0:.1f}\\c{ass_color(c)}&\\3c{ass_color(o)}&}}{line}"
-            for line, k, (c, o) in zip(s.split("\n"), line_scales(s, style), line_colors(s, style)))
+        parts = []
+        for line, k, (c, o), role in zip(s.split("\n"), line_scales(s, style), line_colors(s, style), line_roles(s)):
+            # 덮어쓴 투명도는 다음 줄로 이어지므로, 나눈 이벤트에서는 줄마다 다시 정한다
+            if show is None:
+                alpha = ""
+            elif role not in show:
+                alpha = "\\1a&HFF&\\3a&HFF&\\4a&HFF&"
+            else:
+                back = "&HFF&" if style.box and "main" not in show else "&H66&"
+                alpha = f"\\1a&H00&\\3a&H00&\\4a{back}"
+            parts.append(f"{{\\fs{fs * k:.1f}\\bord{fs * k * style.outline / 100:.1f}"
+                         f"\\blur{fs * k * SOFT if style.soft else 0:.1f}\\c{ass_color(c)}&\\3c{ass_color(o)}&{alpha}}}{line}")
+        return "\\N".join(parts)
+
+    def events(c):
+        """원문/발음 줄을 따로 올렸으면 줄 역할마다 이벤트를 나눠 높이(MarginV)만 다르게 준다.
+        모든 이벤트가 같은 글을 담아(안 보이는 줄 포함) 줄바꿈과 배치가 똑같다."""
+        roles = set(line_roles(c.text))
+        shifts = {"orig": style.orig_y, "pron": style.pron_y}
+        if not any(shifts[r] for r in roles if r in shifts):
+            return [(0, esc(c.text))]
+        groups = {}
+        for r in roles:
+            groups.setdefault(round(h * shifts.get(r, 0.0) / 100), set()).add(r)
+        # 배경 상자는 번역 줄이 있는 이벤트에만 그린다(겹쳐 그려지지 않게)
+        return [(dy, esc(c.text, show)) for dy, show in sorted(groups.items())]
+
+    def line(c, dy, text, split):
+        # 나눈 이벤트는 위치를 직접 준다(\pos). 그래야 libass가 겹친다고 서로 밀어내지 않는다
+        pos = f"\\an2\\pos({w / 2:g},{h - round(h * style.margin / 100) - dy})" if split else ""
+        return f"Dialogue: 0,{t(c.start)},{t(c.end)},D,,0,0,0,,{{{pos}\\fad(120,120)}}{text}\n"
 
     path.write_text(f"""[Script Info]
 ScriptType: v4.00+
@@ -1252,8 +1282,7 @@ Style: D,{style.font},{fs:.1f},{ass_color(style.color)},{ass_color(style.color)}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-""" + "".join(f"Dialogue: 0,{t(c.start)},{t(c.end)},D,,0,0,0,,{{\\fad(120,120)}}{esc(c.text)}\n"
-              for c in cues), encoding="utf-8")
+""" + "".join(line(c, dy, text, len(ev) > 1) for c in cues for ev in [events(c)] for dy, text in ev), encoding="utf-8")
 
 
 def duration(video):

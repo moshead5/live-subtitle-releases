@@ -362,6 +362,7 @@ class Window(QMainWindow):
         self.view.style_ = self.style_
         self.view.clicked.connect(self.toggle_play)
         self.view.margin_changed.connect(lambda v: self.set_style(margin=v))
+        self.view.line_moved.connect(lambda role, v: self.set_style(**{role + "_y": v}))
         left.addWidget(self.view, 1)
         row = QHBoxLayout()
         self.b_play = self.button("재생", self.toggle_play, "Space")
@@ -635,17 +636,33 @@ class Window(QMainWindow):
         self.c_design.setToolTip("고르면 저장해 둔 글꼴, 색, 크기, 높이가 한꺼번에 적용됩니다.")
         self.c_design.activated.connect(lambda _: self.use_design())
         self.b_design_del = self.button("지우기", self.delete_design)
-        g.addWidget(label("내 디자인"), 6, 0)
-        g.addWidget(self.c_design, 6, 1, 1, 3)
-        g.addWidget(self.button("지금 것 저장", self.save_design), 6, 4)
-        g.addWidget(self.b_design_del, 6, 5)
+        # 줄별 높이: 원문, 발음 줄만 따로 위아래로 옮긴다(번역 줄은 위의 '높이')
+        self.s_orig_y, self.s_pron_y = [QDoubleSpinBox(minimum=-50.0, maximum=50.0, singleStep=0.1, decimals=1,
+                                                       suffix="%") for _ in range(2)]
+        for w, role in ((self.s_orig_y, "orig"), (self.s_pron_y, "pron")):
+            w.setButtonSymbols(QAbstractSpinBox.NoButtons)
+            w.setToolTip("이 줄만 위로 올립니다(음수면 아래로). 영상 높이 대비 %, 0.1 단위입니다.\n"
+                         "미리보기에서 Ctrl을 누른 채 이 줄을 끌어도 됩니다.")
+            w.valueChanged.connect(lambda v, r=role: self.set_style(**{r + "_y": round(v, 1)}))
+        g.addWidget(label("줄별 높이"), 6, 0)
+        y_row = QHBoxLayout()
+        y_row.setSpacing(6)
+        for text, w in (("원문", self.s_orig_y), ("발음", self.s_pron_y)):
+            y_row.addWidget(label(text, "dim"))
+            y_row.addWidget(w, 1)
+        y_row.addWidget(label("Ctrl+끌기로도 됩니다", "dim"))
+        g.addLayout(y_row, 6, 1, 1, 5)
+        g.addWidget(label("내 디자인"), 7, 0)
+        g.addWidget(self.c_design, 7, 1, 1, 3)
+        g.addWidget(self.button("지금 것 저장", self.save_design), 7, 4)
+        g.addWidget(self.b_design_del, 7, 5)
         self.k_fast = QCheckBox("영상 저장할 때 그래픽카드 쓰기 (빠름)")
         self.k_fast.setToolTip("NVIDIA, 인텔, AMD 중 되는 것을 찾아 씁니다. 안 되면 CPU로 저장합니다.\n"
                                "끄면 느리지만 같은 화질에서 파일이 더 작습니다.")
         self.k_fast.setChecked(self.fast)
         self.k_fast.toggled.connect(self.set_fast)
-        g.addWidget(self.k_fast, 7, 0, 1, 6)
-        g.setRowStretch(8, 1)
+        g.addWidget(self.k_fast, 8, 0, 1, 6)
+        g.setRowStretch(9, 1)
         self.list_designs()
         return box
 
@@ -662,7 +679,8 @@ class Window(QMainWindow):
     def use_design(self):
         name = self.c_design.currentText()
         if name in self.designs:
-            self.set_style(**{**dict.fromkeys(self.b_line_colors, ""), "px": 0, **self.designs[name]})
+            self.set_style(**{**dict.fromkeys(self.b_line_colors, ""), "px": 0, "orig_px": 0, "pron_px": 0,
+                              "orig_y": 0.0, "pron_y": 0.0, **self.designs[name]})
         self.b_design_del.setEnabled(name in self.designs)
 
     def save_design(self):
@@ -735,6 +753,7 @@ class Window(QMainWindow):
             w.setSuffix("px" if px else "%")
         self.l_line_size.setText("영상 픽셀 크기" if px else "번역 대비 크기")
         for w, v in ((self.s_size, s.px if px else s.size), (self.s_outline, s.outline), (self.s_margin, s.margin),
+                     (self.s_orig_y, s.orig_y), (self.s_pron_y, s.pron_y),
                      (self.s_orig, core.line_px(s, "orig") if px else s.orig),
                      (self.s_pron, core.line_px(s, "pron") if px else s.pron)):
             w.setValue(v)

@@ -1,9 +1,9 @@
 {
-  "version": "1.11.2",
+  "version": "1.11.3",
   "runtime": 1,
-  "file": "app-1.11.2.zip",
-  "notes": "여러 자막을 함께 옮기기(Ctrl/Shift 선택, 빈 곳 끌어 선택)",
-  "sha256": "be592c51a6016f756d134f9bf355b5e134361991f07b9214bc24aac11e9f541c",
+  "file": "app-1.11.3.zip",
+  "notes": "원문·발음 줄 높이를 따로 조정(0.1% 단위, Ctrl+끌기)",
+  "sha256": "0804c883f24d90d701cc479d3f00c38936db6ba18c9c479c8bb82109ab53289c",
   "exe_url": "",
   "exe_sha256": ""
 }
