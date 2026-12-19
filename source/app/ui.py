@@ -279,7 +279,8 @@ class VideoView(QWidget):
 class Timeline(QWidget):
     """소리 트랙과 자막 트랙. 자막 블록을 끌어 옮기거나 양 끝을 끌어 길이를 바꾼다."""
     seek = Signal(float)
-    picked = Signal(int, bool)            # 줄 번호, 여러 개 선택 여부
+    picked = Signal(int, str)             # 줄 번호, ""(하나만)/"toggle"(Ctrl)/"range"(Shift)
+    boxed = Signal(list, bool)            # 끌어서 고른 줄들(Ctrl/Shift면 기존 선택 포함), 예비
     opened = Signal(int)
     drag_started = Signal()
     dragged = Signal(int, str, float)     # 줄 번호, move/start/end, 새 시각
@@ -304,6 +305,8 @@ class Timeline(QWidget):
         self.press = None
         self.active = False
         self.snap_x = None
+        self.box = None    # 빈 자막 칸을 끌어 여러 줄을 고를 때 (시작 x, 지금 x)
+        self.pending = -1  # 여러 줄 선택 중 하나를 그냥 누르면, 끌지 않고 놓을 때 그 줄만 고른다
         self.follow = True  # 재생 위치를 따라 화면을 넘길지. 직접 움직이면 꺼진다
         # 끌다가 왼쪽/오른쪽 끝에 닿으면 그쪽으로 저절로 넘긴다
         self.edge_timer = QTimer(self, interval=30)
@@ -446,6 +449,11 @@ class Timeline(QWidget):
         if self.snap_x is not None:
             p.setPen(QPen(QColor(c["review_text"]), 1, Qt.DashLine))
             p.drawLine(QPointF(self.snap_x, a0), QPointF(self.snap_x, self.height()))
+        if self.box:
+            x1, x2 = sorted(self.box)
+            p.setPen(QPen(QColor(c["accent"]), 1, Qt.DashLine))
+            p.setBrush(QColor(0, 0, 0, 0))
+            p.drawRect(QRectF(max(x1, self.HEAD), s0 + 1, x2 - max(x1, self.HEAD), self.SUBS - 2))
         x = self.x(self.pos)
         p.fillRect(QRectF(x - 1, 0, 2, self.height()), QColor(c["play"]))
         p.setBrush(QColor(c["play"]))
@@ -470,16 +478,34 @@ class Timeline(QWidget):
         if e.button() != Qt.LeftButton or not self.isEnabled():
             return
         i, part = self.hit(e.position())
+        mods = e.modifiers()
         if i < 0:
+            if e.position().y() >= self.RULER + self.AUDIO + 4 and e.position().x() >= self.HEAD:
+                # 자막 칸의 빈 곳: 그냥 누르면 그 자리로 가고, 끌면 둘러싼 자막들을 고른다
+                x = e.position().x()
+                add = bool(mods & (Qt.ControlModifier | Qt.ShiftModifier))
+                self.press = ("box", x, set(self.selected) if add else set())
+                self.box = None
+                return
             self.press = ("seek",)
             self.follow = True
             self.scrub_started.emit()
             self.scrub(e.position().x())
             return
-        self.picked.emit(i, bool(e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)))
+        mode = "range" if mods & Qt.ShiftModifier else "toggle" if mods & Qt.ControlModifier else ""
+        group = part == "move" and i in self.selected and len(self.selected) > 1
+        self.pending = -1
+        if group and not mode:
+            self.pending = i  # 여러 줄을 함께 끌 수 있게 지금은 선택을 그대로 둔다
+        elif mode == "toggle" and i in self.selected and part == "move":
+            self.pending = -2 - i  # Ctrl로 이미 고른 줄을 누르면, 끌지 않았을 때만 선택에서 뺀다
+            group = len(self.selected) > 1
+        else:
+            self.picked.emit(i, mode)
+            group = part == "move" and i in self.selected and len(self.selected) > 1
         q = self.cues[i]
         x0 = e.position().x()
-        self.press = (part, i, x0, q.start, q.end, self.t(x0))
+        self.press = (part, i, x0, q.start, q.end, self.t(x0), set(self.selected) if group else {i})
 
     def mouseMoveEvent(self, e):
         x = e.position().x()
@@ -519,7 +545,17 @@ class Timeline(QWidget):
         if self.press[0] == "seek":
             self.scrub(x)
             return
-        part, i, x0, start, end, t0 = self.press
+        if self.press[0] == "box":
+            x0 = self.press[1]
+            if self.box is None and abs(x - x0) < 4:
+                return
+            self.box = (x0, x)
+            a, b = sorted((self.t(x0), self.t(x)))
+            inside = {k for k, q in enumerate(self.cues) if q.end > a and q.start < b}
+            self.boxed.emit(sorted(inside | self.press[2]), False)
+            self.update()
+            return
+        part, i, x0, start, end, t0, group = self.press
         if not self.active:
             if abs(self.t(x) - t0) * self.px() < 4:
                 return  # 그냥 누른 것은 이동으로 치지 않는다
@@ -529,7 +565,7 @@ class Timeline(QWidget):
         t = (end if part == "end" else start) + (self.t(x) - t0)
         self.snap_x = None
         if not mods & Qt.AltModifier:
-            marks = [self.pos] + [m for k, q in enumerate(self.cues) if k != i and abs(k - i) < 3
+            marks = [self.pos] + [m for k, q in enumerate(self.cues) if k not in group and abs(k - i) < 3
                                   for m in (q.start, q.end)]
             near = min(marks, key=lambda m: abs(m - t))
             if abs(near - t) * self.px() < 7:
@@ -542,15 +578,29 @@ class Timeline(QWidget):
         self.seek.emit(self.pos)
         self.update()
 
-    def mouseReleaseEvent(self, _):
+    def mouseReleaseEvent(self, e):
         self.edge_timer.stop()
+        self._release_x = e.position().x()
         if self.press and self.press[0] == "seek":
             self.press = None
             self.scrub_done.emit(self.pos)
             return
+        if self.press and self.press[0] == "box":
+            box, self.press, self.box = self.box, None, None
+            if box is None:  # 끌지 않고 눌렀다 놓았으면 그 자리로 간다
+                self.follow = True
+                self.scrub(self._release_x)
+                self.scrub_done.emit(self.pos)
+            self.update()
+            return
         moved, self.press, self.active, self.snap_x = self.active, None, False, None
+        pending, self.pending = self.pending, -1
         if moved:
             self.drag_done.emit()
+        elif pending >= 0:
+            self.picked.emit(pending, "")
+        elif pending <= -2:
+            self.picked.emit(-2 - pending, "toggle")
         self.update()
 
     def mouseDoubleClickEvent(self, e):

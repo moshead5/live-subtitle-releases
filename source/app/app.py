@@ -521,6 +521,7 @@ class Window(QMainWindow):
         self.line.scrub_started.connect(self.on_scrub_start)
         self.line.scrub_done.connect(self.on_scrub_done)
         self.line.picked.connect(self.on_pick)
+        self.line.boxed.connect(self.on_box)
         self.line.opened.connect(self.on_open_cue)
         self.line.drag_started.connect(self.on_drag_start)
         self.line.dragged.connect(self.on_drag)
@@ -2129,12 +2130,27 @@ class Window(QMainWindow):
                 w.clear()
         self.line.update()
 
-    def on_pick(self, i, multi):
+    def on_pick(self, i, mode):
+        """타임라인에서 자막을 누름. Ctrl: 하나씩 더하거나 빼기, Shift: 지금 줄부터 누른 줄까지."""
         rows = self.rows()
-        if multi:
-            self.refresh(sorted(set(rows) ^ {i}))
+        if mode == "toggle":
+            self.refresh(sorted(set(rows) ^ {i}) or [i])
+        elif mode == "range" and rows:
+            anchor = self.row() if self.row() >= 0 else rows[0]
+            a, b = sorted((anchor, i))
+            self.refresh(sorted(set(rows) | set(range(a, b + 1))))
         elif i not in rows or len(rows) > 1:
             self.refresh(i)
+
+    def on_box(self, rows, add):
+        """빈 자막 칸을 끌어 둘러싼 줄들을 고른다. Ctrl/Shift를 누르고 있으면 기존 선택에 더한다."""
+        want = sorted(set(rows))
+        if want == self.rows():
+            return
+        if want:
+            self.refresh(want)
+        else:
+            self.table.clearSelection()
 
     def on_open_cue(self, i):
         """두 번 누르면 시작 시간을 바로 입력할 수 있게 한다."""
@@ -2151,6 +2167,21 @@ class Window(QMainWindow):
         if i >= len(self.before_drag):
             return
         self.cues = [replace(c) for c in self.before_drag]
+        group = self.line.press[6] if self.line.press and len(self.line.press) > 6 else {i}
+        if part == "move" and len(group) > 1:  # 고른 줄들을 간격 그대로 함께 옮긴다
+            moved = [self.cues[k] for k in group]
+            core.move_group(self.cues, group, t - self.before_drag[i].start)
+            for c in moved:
+                c.review = ""
+            self.line.cues = self.cues
+            rows = [k for k, c in enumerate(self.cues) if any(c is m for m in moved)]
+            self.line.selected = set(rows)
+            first = self.cues[rows[0]]
+            for w, v in ((self.e_start, first.start), (self.e_end, self.cues[rows[-1]].end),
+                         (self.e_len, self.cues[rows[-1]].end - first.start)):
+                w.show_value(v)
+            self.line.update()
+            return
         if part == "end":
             core.place(self.cues, i, end=t)
         else:
@@ -2278,12 +2309,10 @@ class Window(QMainWindow):
             return
         self.snapshot()
         picked = [self.cues[r] for r in rows]
-        for c in picked:
-            length = c.end - c.start
-            c.start = max(0.0, c.start + d)
-            c.end = c.start + length
-        self.cues.sort(key=lambda c: c.start)
+        got = core.move_group(self.cues, rows, d)
         self.refresh([i for i, c in enumerate(self.cues) if any(c is q for q in picked)])
+        if abs(got - d) > 1e-6:
+            self.set_status("앞뒤 자막과 순서가 바뀌지 않는 범위까지만 옮겼습니다.", 0)
 
     def add(self):
         self.snapshot()

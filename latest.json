@@ -1,9 +1,9 @@
 {
-  "version": "1.11.1",
+  "version": "1.11.2",
   "runtime": 1,
-  "file": "app-1.11.1.zip",
-  "notes": "작업 저장(Ctrl+S)과 저장본 되돌리기, px 단위에서 원문·발음 크기도 픽셀로",
-  "sha256": "84f97f4f430f637fc1d8067c29bfca73cca522b642effdd420371b53d021baaf",
+  "file": "app-1.11.2.zip",
+  "notes": "여러 자막을 함께 옮기기(Ctrl/Shift 선택, 빈 곳 끌어 선택)",
+  "sha256": "be592c51a6016f756d134f9bf355b5e134361991f07b9214bc24aac11e9f541c",
   "exe_url": "",
   "exe_sha256": ""
 }

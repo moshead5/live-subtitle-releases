@@ -1462,6 +1462,43 @@ def place(cues, i, start=None, end=None, keep_length=True):
     c.end = max(c.start + MIN_LEN, min(c.end, nxt.start) if nxt else c.end)
 
 
+def move_group(cues, rows, d):
+    """선택한 여러 줄을 함께 d초 옮긴다. 줄 사이 간격은 그대로 두고, 선택하지 않은 줄의 시작은 바꾸지 않는다.
+
+    선택하지 않은 줄을 넘어가지 않게 d를 줄인다. 실제로 옮긴 초를 돌려준다.
+    """
+    rows = sorted(set(r for r in rows if 0 <= r < len(cues)))
+    if not rows:
+        return 0.0
+    picked = set(rows)
+    lo, hi = -cues[rows[0]].start, float("inf")
+    for r in rows:
+        c = cues[r]
+        p = next((k for k in range(r - 1, -1, -1) if k not in picked), None)
+        n = next((k for k in range(r + 1, len(cues)) if k not in picked), None)
+        if p is not None:
+            lo = max(lo, cues[p].start + MIN_LEN - c.start)
+        if n is not None:
+            hi = min(hi, cues[n].start - MIN_LEN - c.start)
+    if lo > hi:
+        return 0.0
+    d = max(lo, min(hi, d))
+    joined = {r for r in rows if r and r - 1 not in picked and abs(cues[r - 1].end - cues[r].start) < 0.005}
+    for r in rows:
+        cues[r].start += d
+        cues[r].end += d
+    for r in rows:
+        c = cues[r]
+        if r and r - 1 not in picked:  # 앞의 선택 안 한 줄이 덮이면 그 줄 끝을 줄인다
+            p = cues[r - 1]
+            if r in joined or p.end > c.start:
+                p.end = max(p.start + MIN_LEN, c.start)
+        if r + 1 < len(cues) and r + 1 not in picked and c.end > cues[r + 1].start:
+            c.end = max(c.start + MIN_LEN, cues[r + 1].start)
+    cues.sort(key=lambda c: c.start)
+    return d
+
+
 def tap_start(cues, i, now):
     """i번째 줄의 시작을 now로 옮기고, 앞뒤 줄이 순서대로 이어지게 맞춘다."""
     c = cues[i]
