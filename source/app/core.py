@@ -1457,7 +1457,8 @@ def load_project(path):
         if not (cues or lyrics.strip()) or any(c.end <= c.start for c in cues):
             return None
         return {"cues": cues, "lyrics": lyrics, "version": str(d.get("version", "0")), "video": str(d.get("video", "")),
-                "pos": float(d.get("pos", 0)), "voice": str(d.get("voice", "")), "time": float(d.get("time", 0))}
+                "pos": float(d.get("pos", 0)), "voice": str(d.get("voice", "")), "time": float(d.get("time", 0)),
+                "style": d.get("style") if isinstance(d.get("style"), dict) else None}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 

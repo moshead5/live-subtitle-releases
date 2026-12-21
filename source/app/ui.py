@@ -62,7 +62,7 @@ QCheckBox::indicator {{ width: 15px; height: 15px; border: 1px solid {dim}; bord
 QCheckBox::indicator:checked {{ image: url("{res}/check.png"); background: {accent}; border-color: {accent}; }}
 QToolTip {{ background: {panel}; color: {text}; border: 1px solid {line}; padding: 4px; }}
 QTabWidget::pane {{ border: none; }}
-QTabBar::tab {{ background: transparent; color: {dim}; padding: 6px 14px; border-bottom: 2px solid transparent; }}
+QTabBar::tab {{ background: transparent; color: {dim}; padding: 9px 14px; border-bottom: 2px solid transparent; }}
 QTabBar::tab:selected {{ color: {text}; border-bottom-color: {accent}; }}
 QScrollBar#time {{ height: 11px; background: transparent; }}
 QScrollBar#time::handle {{ background: {line}; border-radius: 5px; min-width: 28px; }}

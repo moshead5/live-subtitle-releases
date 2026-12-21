@@ -22,9 +22,9 @@ import traceback
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer, QTranslator, QUrl, Signal
+from PySide6.QtCore import Q_ARG, QEvent, QMetaObject, Qt, QTimer, QTranslator, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon
-from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer, QVideoSink
+from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (QMenu, QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QDoubleSpinBox,
                                QColorDialog, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -96,6 +96,51 @@ def panel(layout):
     return f
 
 
+class Player(QMediaPlayer):
+    """재생, 멈춤, 이동을 Qt 이벤트로 넘겨서 실행하는 플레이어.
+
+    PySide의 setPosition 등은 끝날 때까지 파이썬 전체를 붙잡은 채 재생 스레드를 기다린다. 그때 그 스레드가
+    파이썬을 기다리면 서로 기다리다 앱이 굳는다. 이벤트로 넘기면 파이썬을 놓아 준 상태에서 실행된다.
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.wanted, self.asked = None, 0
+
+    def later(self, name, *args):
+        QMetaObject.invokeMethod(self, name, Qt.QueuedConnection, *args)
+
+    def want(self, state):
+        """요청이 실행되기 전에 상태를 물어도 요청한 상태로 답한다."""
+        self.wanted, self.asked = state, self.asked + 1
+        QTimer.singleShot(0, lambda n=self.asked: self.forget(n))
+
+    def forget(self, n):
+        if n == self.asked:
+            self.wanted = None
+
+    def setSource(self, url):
+        self.later("setSource", Q_ARG(QUrl, url))
+
+    def setPosition(self, ms):
+        self.later("setPosition", Q_ARG("qlonglong", int(ms)))
+
+    def play(self):
+        self.later("play")
+        self.want(QMediaPlayer.PlayingState)
+
+    def pause(self):
+        self.later("pause")
+        self.want(QMediaPlayer.PausedState)
+
+    def stop(self):
+        self.later("stop")
+        self.want(QMediaPlayer.StoppedState)
+
+    def playbackState(self):
+        return super().playbackState() if self.wanted is None else self.wanted
+
+
 class Window(QMainWindow):
     status = Signal(str, object)
     finished = Signal(object, object, object)
@@ -107,10 +152,11 @@ class Window(QMainWindow):
         super().__init__()
         self.setWindowTitle("라이브 자막 메이커")
         self.resize(1320, 880)
-        self.setMinimumSize(1080, 760)
+        self.setMinimumSize(1200, 760)
         self.setAcceptDrops(True)
         self.video = None
-        self.cues, self.undo_stack = [], []
+        self.cues, self.undo_stack, self.redo_stack = [], [], []
+        self.style_key, self.style_at = None, 0.0
         self.busy = self.cancel = self.filling = False
         self.prefix = self.gpu_note = ""
         self.vocals = None                  # 이번에 뽑아 둔 목소리(16kHz). 다시 맞추기에 쓴다
@@ -119,6 +165,7 @@ class Window(QMainWindow):
         self.designs, self.fast, self.volume, self.no_dml = {}, True, 100, False
         self.frames, self.scrub_sound, self.fps = True, True, 30.0
         self.scrub_pcm, self.scrub_sink, self.scrub_dev, self.scrub_last = None, None, None, -1
+        self.scrub_rest = 0.0               # 소리 장치 오류가 나면 이 시각까지 쉬었다가 다시 해 본다
         self.dml_wanted = False
         self.project = self.last_saved = self.recent_video = None
         self.has_saved_cues = False
@@ -140,14 +187,14 @@ class Window(QMainWindow):
         lay.addLayout(self.build_status())
         self.setCentralWidget(root)
 
-        self.player = QMediaPlayer(self)
+        self.player = Player(self)
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
         self.set_volume(self.volume)
         self.sink = QVideoSink(self)
         self.player.setVideoSink(self.sink)
         self.sink.videoFrameChanged.connect(self.view.set_frame)
-        self.live_player = QMediaPlayer(self)  # 라이브 나누기 화면의 미리보기
+        self.live_player = Player(self)  # 라이브 나누기 화면의 미리보기
         self.live_audio = QAudioOutput(self)
         self.live_audio.setVolume((self.volume / 100) ** 2)
         self.live_player.setAudioOutput(self.live_audio)
@@ -159,6 +206,8 @@ class Window(QMainWindow):
         self.player.durationChanged.connect(self.on_duration)
         self.player.playbackStateChanged.connect(self.on_state)
         self.player.errorOccurred.connect(lambda *_: self.player_error())
+        self.devices = QMediaDevices(self)
+        self.devices.audioOutputsChanged.connect(self.follow_speaker)
         self.target, self.target_until, self.resume = None, 0.0, False
         self.scrub_timer = QTimer(self, interval=80, singleShot=True)
         self.scrub_timer.timeout.connect(self.scrub_step)
@@ -441,16 +490,15 @@ class Window(QMainWindow):
         ops = QHBoxLayout()
         self.b_add = self.button("줄 추가", self.add)
         self.b_del = self.button("줄 삭제", self.delete, "Delete")
-        self.b_undo = self.button("되돌리기", self.undo, "Ctrl+Z")
+        self.b_undo = self.button("되돌리기", self.undo, "Ctrl+Z. 자막과 디자인 바꾼 것을 되돌립니다.")
+        self.b_undo2 = self.button("다시 실행", self.undo_undo, "Ctrl+Y. 되돌린 것을 다시 실행합니다.")
         self.b_merge = self.button("합치기", self.merge, "여러 줄을 선택해 한 자막으로 합칩니다. (Ctrl 또는 Shift로 선택)")
-        for b in (self.b_add, self.b_del, self.b_merge, self.b_undo):
+        for b in (self.b_add, self.b_del, self.b_merge):
             ops.addWidget(b)
         ops.addStretch(1)
         self.b_save = self.button("작업 저장", self.manual_save,
-                                  "지금 상태를 저장본으로 따로 남깁니다 (Ctrl+S). 자동 저장은 2초마다 따로 됩니다.")
+                                  "지금 자막과 디자인을 저장본으로 따로 남깁니다 (Ctrl+S). 자동 저장은 2초마다 따로 됩니다.")
         self.b_saves = self.button("저장본", self.show_saves, "Ctrl+S로 남긴 저장본으로 되돌립니다.")
-        ops.addWidget(self.b_save)
-        ops.addWidget(self.b_saves)
         self.b_srt = self.button("SRT 저장", self.save_srt)
         self.b_burn = self.button("자막 영상 저장", self.burn, name="primary")
         ops.addWidget(self.b_srt)
@@ -458,6 +506,13 @@ class Window(QMainWindow):
         right.addLayout(ops)
 
         tabs = QTabWidget()
+        corner = QWidget()  # 자막과 디자인에 모두 쓰는 것은 두 탭에서 다 보이게 탭 옆에 둔다
+        both = QHBoxLayout(corner)
+        both.setContentsMargins(0, 0, 0, 2)
+        both.setSpacing(6)
+        for b in (self.b_undo, self.b_undo2, self.b_save, self.b_saves):
+            both.addWidget(b)
+        tabs.setCornerWidget(corner, Qt.TopRightCorner)
         listing = QWidget()
         right.setContentsMargins(0, 6, 0, 0)
         listing.setLayout(right)
@@ -728,6 +783,16 @@ class Window(QMainWindow):
     def set_style(self, **kw):
         if self.filling or all(getattr(self.style_, k) == v for k, v in kw.items()):
             return
+        key, now = tuple(sorted(kw)), time.monotonic()
+        if key != self.style_key or now - self.style_at > 1.0:  # 끌거나 이어서 입력한 것은 되돌리기 한 번으로
+            self.snapshot()
+            self.editing = None
+        self.style_key, self.style_at = key, now
+        self.put_style(kw)
+        self.update_buttons()
+
+    def put_style(self, kw):
+        """되돌리기에 남기지 않고 디자인을 바꾼다."""
         for k, v in kw.items():
             setattr(self.style_, k, v)
         self.sync_style_widgets()
@@ -918,6 +983,7 @@ class Window(QMainWindow):
         self.b_merge.setEnabled(idle and len(self.rows()) > 1)
         self.t_cue.setEnabled(idle and row >= 0)
         self.b_undo.setEnabled(idle and bool(self.undo_stack))
+        self.b_undo2.setEnabled(idle and bool(self.redo_stack))
         self.b_save.setEnabled(idle)
         self.b_saves.setEnabled(idle)
         self.b_add.setEnabled(idle)
@@ -939,7 +1005,8 @@ class Window(QMainWindow):
                 return
         cues = [[round(float(c.start), 3), round(float(c.end), 3), c.text, c.review] for c in self.cues]
         lyrics = self.t_lyrics.toPlainText()
-        if (cues, lyrics) == self.last_saved:
+        now = (cues, lyrics, asdict(self.style_))
+        if now == self.last_saved:
             return
         try:
             core.save_project(self.project, self.project_data(self.video, self.cues, lyrics, self.now(),
@@ -947,7 +1014,7 @@ class Window(QMainWindow):
         except OSError as e:
             self.l_saved.setText(f"자동 저장 실패: {e.strerror or e}")
             return
-        self.last_saved = (cues, lyrics)
+        self.last_saved = now
         self.has_saved_cues = bool(cues)
         self.l_saved.setText(time.strftime("자동 저장됨 %H:%M:%S"))
 
@@ -1005,8 +1072,9 @@ class Window(QMainWindow):
     def load_save(self, d):
         if self.busy:
             return
+        self.snapshot(lyrics=True)
+        self.put_style(self.saved_style(d))
         if d["cues"]:
-            self.snapshot()
             self.cues = [replace(c) for c in d["cues"]]
             self.t_lyrics.setPlainText(d["lyrics"])
             self.show_editor()
@@ -1018,12 +1086,19 @@ class Window(QMainWindow):
         self.set_status(f"{when}에 저장한 상태로 되돌렸습니다. 마음에 안 들면 되돌리기(Ctrl+Z)를 누르세요.", 0)
         self.update_buttons()
 
-    def project_data(self, video, cues, lyrics, pos, voice):
+    def project_data(self, video, cues, lyrics, pos, voice, style=None):
         if voice is not None:
             voice = base64.b64encode((np.clip(voice, 0, 1) * 255).astype(np.uint8).tobytes()).decode()
         return {"version": VERSION, "time": time.time(), "video": str(video), "lyrics": lyrics, "pos": pos,
                 "cues": [[round(float(c.start), 3), round(float(c.end), 3), c.text, c.review] for c in cues],
-                "voice": voice or ""}
+                "voice": voice or "", "style": asdict(style or self.style_)}
+
+    def saved_style(self, d):
+        """저장된 디자인. 예전 버전에서 저장해 없거나 깨졌으면 빈 것(지금 디자인을 그대로 쓴다)."""
+        try:
+            return {k: type(v)(d["style"].get(k, v)) for k, v in asdict(core.Style(font=self.style_.font)).items()}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return {}
 
     def recent(self):
         """영상 파일이 아직 있는 가장 최근 작업. 오래된 것은 정리한다."""
@@ -1054,6 +1129,7 @@ class Window(QMainWindow):
 
     def restore(self, d):
         self.t_lyrics.setPlainText(d["lyrics"])
+        self.put_style(self.saved_style(d))
         if d["voice"]:
             try:
                 self.line.voice = np.frombuffer(base64.b64decode(d["voice"]), np.uint8).astype(np.float32) / 255
@@ -1096,7 +1172,7 @@ class Window(QMainWindow):
         self.player.setSource(QUrl.fromLocalFile(str(self.video)))
         self.player.pause()
         if tall != was_tall:
-            self.set_style(margin=18 if tall else 7)  # 세로 영상은 앱 버튼을 피해 위로
+            self.put_style(dict(margin=18.0 if tall else 7.0))  # 세로 영상은 앱 버튼을 피해 위로
         if had_cues:  # 앞 영상의 가사가 새 영상에 섞이지 않게 비운다(앞 작업은 저장되어 있다)
             self.t_lyrics.clear()
         self.set_cues([])
@@ -1149,8 +1225,8 @@ class Window(QMainWindow):
 
     def set_cues(self, cues, undoable=False):
         """undoable이면 되돌리기로 이전 자막 전체를 되살릴 수 있다."""
-        old = self.cues
-        self.cues, self.undo_stack = cues, [old] if undoable and old else []
+        old = self.state() if undoable and self.cues else None
+        self.cues, self.undo_stack, self.redo_stack = cues, [old] if old else [], []
         self.refresh(0 if cues else None)
 
     def show_editor(self):
@@ -1213,7 +1289,7 @@ class Window(QMainWindow):
                 self.line.scale = self.line.span() / min(30.0, self.line.total)  # 30초씩 보이게
             self.line.set_left(cues[0].start - 2)
             if any(core.JA.search(c.text) for c in cues) and self.style_.font not in core.FONTS:
-                self.set_style(**PRESETS["명조"])  # 맑은 고딕에는 없는 일본어 한자가 있다
+                self.put_style(PRESETS["명조"])  # 맑은 고딕에는 없는 일본어 한자가 있다
             self.show_editor()
             n = sum(bool(c.review) for c in cues)
             self.set_status(f"자막 {len(cues)}줄 완성. " + (f"노란 줄 {n}개를 확인하세요." if n else "")
@@ -1817,19 +1893,19 @@ class Window(QMainWindow):
             cues, _, vocals = self.produce(video, lines, lang, model, use_gpu, everything)
             if project.is_file():  # 이 영상에서 편집하던 것이 있으면 한 벌 남겨 둔다
                 os.replace(project, project.with_suffix(".bak"))
-            core.save_project(project, self.project_data(video, cues, lyrics, 0.0, core.peaks(vocals, 16000)))
+            look = replace(style)
+            if any(core.JA.search(c.text) for c in cues) and look.font not in core.FONTS:
+                look = replace(look, **PRESETS["명조"])
+            tall = size[0] < size[1]
+            if tall != tall_now:
+                look.margin = 18.0 if tall else 7.0
+            core.save_project(project, self.project_data(video, cues, lyrics, 0.0, core.peaks(vocals, 16000), look))
             core.save_vocals(project, vocals)
             srt = core.free_path(video.with_suffix(".srt"))
             core.write_srt(cues, srt)
             n = sum(bool(c.review) for c in cues)
             text = f"완료, 자막 {len(cues)}줄" + (f" (확인할 줄 {n}개)" if n else "")
             if burn:
-                look = replace(style)
-                if any(core.JA.search(c.text) for c in cues) and look.font not in core.FONTS:
-                    look = replace(look, **PRESETS["명조"])
-                tall = size[0] < size[1]
-                if tall != tall_now:
-                    look.margin = 18 if tall else 7
                 core.burn(video, cues, core.free_path(video.with_name(video.stem + "_자막.mp4")), look,
                           lambda p: self.report(f"영상에 자막을 입히는 중 {p:.0%}", p * 100), fast)
             return text
@@ -1948,10 +2024,28 @@ class Window(QMainWindow):
         self.scrub_sound = on
         self.save_settings()
 
+    def follow_speaker(self):
+        """Windows의 기본 소리 장치가 바뀌면(스피커, 헤드셋) 따라간다."""
+        now = QMediaDevices.defaultAudioOutput()
+        if now.isNull():
+            return
+        for out in (self.audio, self.live_audio):
+            if out.device().id() != now.id():
+                out.setDevice(now)
+        self.drop_scrub()
+        self.scrub_rest = 0.0
+
+    def drop_scrub(self):
+        """끌 때 소리용 장치를 닫는다. 다음에 필요할 때 지금 기본 장치로 다시 연다."""
+        sink, self.scrub_sink, self.scrub_dev = self.scrub_sink, None, None
+        if sink is not None:
+            sink.stop()
+            sink.deleteLater()
+
     def play_scrub(self, t):
         """멈춘 상태에서 움직일 때 그 자리 소리를 한 프레임(최소 0.07초)만큼 들려준다."""
         pcm = self.scrub_pcm
-        if not self.scrub_sound or pcm is None or self.playing():
+        if not self.scrub_sound or pcm is None or self.playing() or time.monotonic() < self.scrub_rest:
             return
         try:
             if self.scrub_sink is None:
@@ -1962,9 +2056,9 @@ class Window(QMainWindow):
                 self.scrub_sink = QAudioSink(QMediaDevices.defaultAudioOutput(), fmt_, self)
                 self.scrub_sink.setBufferSize(core.SCRUB_SR * 2 // 4)  # 0.25초: 쌓여서 늦게 들리지 않게
                 self.scrub_dev = self.scrub_sink.start()
-            if self.scrub_dev is None:
-                return
             sink = self.scrub_sink
+            if self.scrub_dev is None or sink.error() not in (QAudio.NoError, QAudio.UnderrunError):
+                raise OSError("소리 장치를 쓸 수 없음")
             sink.setVolume(self.audio.volume())
             if sink.bufferSize() - sink.bytesFree() > core.SCRUB_SR * 2 * 0.05:
                 return  # 아직 앞 소리가 나는 중: 끌 때 소리가 밀리지 않게 건너뛴다
@@ -1980,7 +2074,8 @@ class Window(QMainWindow):
                 piece[-fade:] *= ramp[::-1]
             self.scrub_dev.write(piece.astype(np.int16).tobytes())
         except Exception:
-            self.scrub_sound = False  # 소리 장치 문제면 조용히 끈다(설정은 그대로)
+            self.drop_scrub()  # 소리 장치 문제면 잠시 쉬었다가 다시 연다(설정은 그대로)
+            self.scrub_rest = time.monotonic() + 3
 
     def set_volume(self, v):
         """슬라이더 값을 귀에 자연스러운 크기로 바꾼다."""
@@ -2097,15 +2192,37 @@ class Window(QMainWindow):
                 item.setFont(f)
         self.filling = filling
 
-    def snapshot(self):
-        self.undo_stack.append([replace(c) for c in self.cues])
+    def state(self, lyrics=False):
+        """되돌릴 때 필요한 것: 자막, 디자인, (저장본을 불러올 때만) 가사."""
+        return ([replace(c) for c in self.cues], asdict(self.style_),
+                self.t_lyrics.toPlainText() if lyrics else None)
+
+    def snapshot(self, lyrics=False):
+        self.undo_stack.append(self.state(lyrics))
         del self.undo_stack[:-200]
+        self.redo_stack.clear()
+        self.style_key = None
 
     def undo(self):
-        if self.undo_stack and not self.busy:
-            row = self.row()
-            self.cues = self.undo_stack.pop()
-            self.refresh(max(0, min(row, len(self.cues) - 1)))
+        self.travel(self.undo_stack, self.redo_stack, "되돌렸습니다")
+
+    def undo_undo(self):
+        self.travel(self.redo_stack, self.undo_stack, "다시 실행했습니다")
+
+    def travel(self, source, other, what):
+        if not source or self.busy or self.line.press:
+            return
+        cues, style, lyrics = source.pop()
+        other.append(self.state(lyrics is not None))
+        rows, row = self.rows(), self.row()
+        same, look = cues == self.cues, style != asdict(self.style_)
+        self.cues, self.style_key = cues, None
+        if look:
+            self.put_style(style)
+        if lyrics is not None:
+            self.t_lyrics.setPlainText(lyrics)
+        self.refresh(rows if same else max(0, min(row, len(cues) - 1)))
+        self.set_status(("디자인을 " if look and same else "") + what + ".", 0)
 
     def on_edit(self, item):
         if self.filling:
@@ -2273,6 +2390,7 @@ class Window(QMainWindow):
         self.paint_row(r)
         self.line.update()
         self.b_undo.setEnabled(True)
+        self.b_undo2.setEnabled(bool(self.redo_stack))
 
     def on_double_click(self, r, col):
         if col == 2 and "\n" in self.cues[r].text:
@@ -2419,15 +2537,20 @@ class Window(QMainWindow):
             if not self.busy:
                 self.manual_save()
             return True
+        # 디자인 숫자 칸에서는 칸 안의 글자가 아니라 디자인을 되돌린다
+        design = (e.type() == QEvent.KeyPress and e.modifiers() & Qt.ControlModifier
+                  and isinstance(QApplication.focusWidget(), (QSpinBox, QDoubleSpinBox, QComboBox))
+                  and (e.key() in (Qt.Key_Z, Qt.Key_Y) or sys.platform == "win32" and e.nativeVirtualKey() in (0x5A, 0x59)))
         if (e.type() != QEvent.KeyPress or self.pages.currentIndex() != 1 or not self.isActiveWindow()
-                or isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))):
+                or not design and isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))):
             return False
         ctrl = bool(e.modifiers() & Qt.ControlModifier)
         # 한글 입력 상태에서도 같은 키로 동작하도록 실제 자판 위치도 본다
         key = {0x54: Qt.Key_T, 0x59: Qt.Key_Y, 0x52: Qt.Key_R, 0x4E: Qt.Key_N, 0x4F: Qt.Key_O, 0x5A: Qt.Key_Z}.get(
             e.nativeVirtualKey() if sys.platform == "win32" else 0, e.key())
         if ctrl:
-            act = {Qt.Key_Z: self.undo, Qt.Key_Left: lambda: self.nudge(-self.step()),
+            again = e.modifiers() & Qt.ShiftModifier
+            act = {Qt.Key_Z: self.undo_undo if again else self.undo, Qt.Key_Y: self.undo_undo, Qt.Key_Left: lambda: self.nudge(-self.step()),
                    Qt.Key_Right: lambda: self.nudge(self.step())}.get(key)
         elif e.modifiers() & Qt.ShiftModifier and key in (Qt.Key_Left, Qt.Key_Right):
             act = lambda: self.step_frames(5 if key == Qt.Key_Right else -5)  # noqa: E731
@@ -2543,6 +2666,7 @@ def selftest(report):
             lines.append("autosave ok")
             w.player.stop()
             w.player.setSource(QUrl())
+            app.processEvents()
         lines.append("PASS")
     except BaseException:
         lines.append(traceback.format_exc())
