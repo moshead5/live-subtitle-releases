@@ -1481,7 +1481,7 @@ class Window(QMainWindow):
     # ------------------------------------------------ 라이브 나누기
 
     def build_live(self):
-        self.live_video, self.live_songs = None, []
+        self.live_video, self.live_songs, self.live_left = None, [], []
         left = QVBoxLayout()
         top = QHBoxLayout()
         top.addWidget(label("라이브 나누기", "head"))
@@ -1490,7 +1490,7 @@ class Window(QMainWindow):
         self.b_live_open = self.button("영상 선택", self.open_live)
         top.addWidget(self.b_live_open)
         left.addLayout(top)
-        tip = label("라이브 풀영상에서 노래 부분을 찾아 곡마다 나눕니다. 부른 가사를 알아듣고 무료 가사 데이터베이스(LRCLIB)에서 "
+        tip = label("라이브 풀영상에서 목소리로 부르는 부분을 찾아 곡마다 나눕니다. 반주만 나오는 대기 음악은 뺍니다. 부른 가사를 알아듣고 무료 가사 데이터베이스(LRCLIB)에서 "
                     "곡 제목을 찾습니다. 오른쪽에 곡 목록(세트리스트)을 붙여 넣으면 훨씬 잘 찾습니다. "
                     "시작, 끝, 제목은 두 번 눌러 고칠 수 있습니다.", "dim")
         tip.setWordWrap(True)
@@ -1514,7 +1514,11 @@ class Window(QMainWindow):
         self.b_live_find = self.button("노래 찾기", self.find_live, name="primary")
         self.b_live_del = self.button("목록에서 빼기", self.live_remove, "노래가 아닌 부분이면 뺍니다.")
         self.b_live_join = self.button("다음 곡과 합치기", self.live_join, "한 곡이 둘로 나뉘었으면 합칩니다.")
-        for b in (self.b_live_find, self.b_live_del, self.b_live_join):
+        self.b_live_cut = self.button("여기서 나누기", self.live_cut,
+                                      "두 곡이 붙어 있으면, 다음 곡이 시작되는 곳에 재생을 멈추고 누르세요.")
+        self.b_live_left = self.button("뺀 음악 보기", self.live_restore,
+                                       "부르는 소리가 거의 없어서 뺀 음악(대기 음악, 연주곡)을 목록에 넣습니다. 저장하기 전에 필요 없는 것은 빼세요.")
+        for b in (self.b_live_find, self.b_live_del, self.b_live_join, self.b_live_cut, self.b_live_left):
             row.addWidget(b)
         row.addStretch(1)
         left.addLayout(row)
@@ -1559,6 +1563,9 @@ class Window(QMainWindow):
         self.b_live_find.setEnabled(idle and bool(self.live_video))
         self.b_live_del.setEnabled(idle and picked)
         self.b_live_join.setEnabled(idle and 0 <= r < len(self.live_songs) - 1)
+        self.b_live_cut.setEnabled(idle and picked)
+        self.b_live_left.setEnabled(idle and bool(self.live_left))
+        self.b_live_left.setText(f"뺀 음악 보기 ({len(self.live_left)})" if self.live_left else "뺀 음악 보기")
         self.b_live_save.setEnabled(idle and bool(self.live_songs))
         self.b_live_send.setEnabled(idle and bool(self.live_saved))
         self.t_live.setEnabled(idle)
@@ -1573,7 +1580,7 @@ class Window(QMainWindow):
                 self, "라이브 영상 선택", "", f"영상 ({' '.join('*' + e for e in VIDEO_EXT)});;모든 파일 (*)")
         if not path:
             return
-        self.live_video, self.live_songs, self.live_saved = Path(path), [], []
+        self.live_video, self.live_songs, self.live_saved, self.live_left = Path(path), [], [], []
         self.l_live.setText(self.live_video.name)
         self.live_player.setSource(QUrl.fromLocalFile(str(self.live_video)))
         self.refresh_live()
@@ -1587,13 +1594,13 @@ class Window(QMainWindow):
         warn, warn_text = QColor(self.colors["review"]), QColor(self.colors["review_text"])
         for i, s in enumerate(self.live_songs):
             title = s.title + (f" / {s.artist}" if s.artist else "")
-            check = s.note or (f"가사 일치 {s.score:.0%}" if s.score else "")
+            check = s.doubt or s.note or (f"가사 일치 {s.score:.0%}" if s.score else "")
             for c, v in enumerate((str(i + 1), fmt(s.start), fmt(s.end), fmt(s.end - s.start)[:-3], title, check)):
                 item = QTableWidgetItem(v)
                 item.setToolTip(v if c != 5 else (s.heard[:300] or v))
                 if c in (0, 3, 5):
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                if s.note or not s.title:
+                if s.doubt or s.note or not s.title:
                     item.setBackground(warn)
                     item.setForeground(warn_text)
                 self.t_live.setItem(i, c, item)
@@ -1643,6 +1650,27 @@ class Window(QMainWindow):
             self.live_saved = []
             self.refresh_live(r)
 
+    def live_cut(self):
+        """고른 곡을 지금 재생 위치에서 둘로 나눈다."""
+        r, t = self.t_live.currentRow(), self.live_player.position() / 1000
+        if not 0 <= r < len(self.live_songs):
+            return
+        s = self.live_songs[r]
+        if not s.start + 5 < t < s.end - 5:
+            self.set_status("고른 곡 안에서, 나눌 곳으로 재생을 옮긴 뒤 누르세요 (양 끝 5초는 나눌 수 없습니다).", 0)
+            return
+        self.live_songs.insert(r + 1, songs.Song(t, s.end, note="제목을 적어 주세요"))
+        s.end = t
+        self.live_saved = []
+        self.refresh_live(r + 1)
+
+    def live_restore(self):
+        """목소리가 없어서 뺀 음악을 목록에 넣는다."""
+        self.live_songs += [songs.Song(a, b, doubt="목소리가 거의 없음") for a, b in self.live_left]
+        self.live_songs.sort(key=lambda x: x.start)
+        self.live_left, self.live_saved = [], []
+        self.refresh_live()
+
     def live_seek(self, where):
         r = self.t_live.currentRow()
         if 0 <= r < len(self.live_songs):
@@ -1672,11 +1700,35 @@ class Window(QMainWindow):
             self.report("노래 부분 찾는 중 (처음 한 번은 모델을 내려받습니다)", 0)
             songs.load_model()
             prob, level = songs.music_curve(video, lambda p: self.report(f"노래 부분 찾는 중 {p:.0%}", p * 30))
-            found = [songs.Song(a, b) for a, b in songs.find_songs(prob, level)]
+            step = songs.STEP * songs.HOP / songs.SR
+            music = songs.find_music(prob, level)
+            total, done_s = sum(b - a for a, b in music) or 1, 0.0
+            found, left, voices = [], [], {}
+            for a, b in music:  # 음악이 나오는 곳에서 목소리만 뽑아, 정말 부르는 곳만 곡으로 본다
+                i, j = int(round(a / step)), int(b / step)
+                a, b, parts = i * step, j * step, []
+                for c in np.arange(a, b, 600.0):  # 긴 구간은 10분씩 나눠 메모리를 적게 쓴다
+                    e = min(b, c + 600.0)
+                    if b - e < 5:  # 끝에 남는 짧은 토막은 앞에 붙인다
+                        e = b
+                    self.prefix = f"[부르는 곳 찾기 {done_s / total:.0%}] "
+                    v = self.get_vocals(video, use_gpu, float(c), float(e))[:int(round((e - c) * songs.SR))]
+                    done_s += e - c
+                    parts.append((np.clip(v, -1, 1) * 32767).astype(np.int16))
+                    if e == b:
+                        break
+                voice = np.concatenate(parts)
+                kinds, loud = songs.classify(voice.astype(np.float32))
+                got, out = songs.sung_songs(a, prob[i:j], level[i:j], kinds, loud)
+                left += out
+                for song, lv in got:
+                    k = int((song.sing - a) * songs.SR)
+                    voices[id(song)] = voice[k:k + min(150, int(song.end - song.sing)) * songs.SR].copy()
+                    found.append((song, lv))
+            found = songs.mark_quiet(found)
             for k, song in enumerate(found):
                 self.prefix = f"[{k + 1}/{len(found)}번째 곡] "
-                a = song.start + min(20.0, (song.end - song.start) * 0.1)  # 앞의 전주는 건너뛴다
-                vocals = self.get_vocals(video, use_gpu, a, min(song.end, a + 150))
+                vocals = voices[id(song)].astype(np.float32) / 32768
                 song.heard, _, _ = self.with_whisper(model, use_gpu, lambda m, where: songs.hear(m, vocals))
             self.prefix = ""
             songs.identify(found, setlist, lambda t: self.report(t, 95))
@@ -1684,15 +1736,19 @@ class Window(QMainWindow):
             for song in found:  # 같은 곡이 둘로 나뉘었으면 합친다
                 if merged and song.title and song.title == merged[-1].title and song.start - merged[-1].end < 30:
                     merged[-1].end = song.end
+                    merged[-1].doubt = merged[-1].doubt and song.doubt
                 else:
                     merged.append(song)
-            return merged
+            return merged, left
 
-        def done(found):
+        def done(got):
+            found, self.live_left = got
             self.live_songs, self.live_saved = found, []
+            gone = sum(b - a for a, b in self.live_left)
             self.refresh_live(0)
             n = sum(bool(s.title) for s in found)
             self.set_status(f"노래 {len(found)}곡을 찾았고, 그중 {n}곡의 제목을 찾았습니다. 노란 줄은 들어 보고 고쳐 주세요."
+                            + (f" 부르는 소리가 거의 없는 음악 {len(self.live_left)}곳({gone / 60:.0f}분)은 뺐습니다." if self.live_left else "")
                             if found else "노래 부분을 찾지 못했습니다.", 100)
         self.start(work, done)
 

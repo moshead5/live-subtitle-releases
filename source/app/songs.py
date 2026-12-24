@@ -25,6 +25,9 @@ MODEL_SHA = "3dc88069e0d972eb13db3596b9ef14919e8895f872fb02d943ff20b83fd3ea4c"
 MIN_SONG = 60.0           # 이보다 짧은 음악은 곡으로 보지 않는다(배경음악, 효과음)
 JOIN_GAP = 12.0           # 음악 사이 말이 이보다 짧으면 한 곡으로 이어 본다(간주 중 짧은 말)
 PAD = 1.0                 # 자를 때 앞뒤로 남기는 여유
+VOICE_DB = -12.0          # 목소리가 전체 소리보다 이만큼 안쪽으로 크면 부르고 있는 것으로 본다
+LONG_GAP = 60.0           # 목소리가 이보다 오래 없으면 무조건 다른 곡(간주는 보통 40초 안쪽)
+INTRO, OUTRO = 40.0, 30.0 # 첫 소절 앞, 끝 소절 뒤에서 곡에 넣는 반주의 최대 길이
 
 
 # ---------------------------------------------------------------- 특징(멜 스펙트럼)
@@ -154,12 +157,35 @@ class Song:
     heard: str = ""           # 알아들은 가사(제목 찾기에 씀)
     lyrics: str = ""          # 찾은 곡의 가사(LRCLIB)
     note: str = ""
+    sing: float = 0.0         # 첫 소절이 시작되는 때(제목을 찾을 때 여기부터 듣는다)
+    doubt: str = ""           # 노래가 아닐 수도 있는 까닭
+
+
+def classify(sig):
+    """16kHz 모노(int16 크기의 float)를 0.2초마다 본다: (말/음악/잡음 확률 (N, 3), 소리 크기 dB)."""
+    import torch
+    net = load_model()
+    mspec, energy = features(sig)
+    starts = np.arange(0, max(0, len(mspec) - PATCH) + 1, STEP) if len(mspec) >= PATCH else np.zeros(0, int)
+    if not len(starts):
+        return np.zeros((0, 3), np.float32), np.zeros(0, np.float32)
+    out, lev = [], []
+    for i in range(0, len(starts), 2048):
+        idx = starts[i:i + 2048, None] + np.arange(PATCH)[None]
+        x = mspec[idx][:, :, :21]
+        with np.errstate(invalid="ignore"):
+            m = x.reshape(len(x), -1)
+            x = (x - m.mean(1)[:, None, None]) / (m.std(1)[:, None, None] + 1e-8)
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        with torch.no_grad():
+            out.append(net(torch.from_numpy(x)).numpy())
+        lev.append(10 / np.log(10) * energy[idx].mean(1))  # 로그 에너지 -> dB
+    return np.concatenate(out), np.concatenate(lev)
 
 
 def music_curve(video, progress, cancel=lambda: False):
     """0.2초마다 (음악일 확률, 소리 크기 dB). 긴 영상도 1분씩 나눠 읽어 메모리를 적게 쓴다."""
-    import torch
-    net = load_model()
+    load_model()
     total = core.duration(video) or 1
     piece = 60.0
     probs, levels = [], []
@@ -174,22 +200,11 @@ def music_curve(video, progress, cancel=lambda: False):
         if not len(sig):
             break
         sig = np.concatenate([tail, sig])
-        mspec, energy = features(sig)
-        # 창(0.68초)의 가운데가 0.2초 칸의 가운데에 오게 한다
-        starts = np.arange(0, max(0, len(mspec) - PATCH) + 1, STEP)
-        if len(starts):
-            idx = starts[:, None] + np.arange(PATCH)[None]
-            x = mspec[idx][:, :, :21]
-            m = x.reshape(len(x), -1)
-            x = (x - m.mean(1)[:, None, None]) / (m.std(1)[:, None, None] + 1e-8)
-            x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-            with torch.no_grad():
-                out = np.concatenate([net(torch.from_numpy(x[i:i + 2048])).numpy() for i in range(0, len(x), 2048)])
+        out, lev = classify(sig)
+        if len(out):
             probs.append(out[:, 1])
-            e = energy[idx].mean(1)
-            levels.append(10 / np.log(10) * e)  # 로그 에너지 -> dB
-        used = len(starts) * STEP * HOP
-        tail = sig[used:]
+            levels.append(lev)
+        tail = sig[len(out) * STEP * HOP:]
         pos += piece
         progress(min(1.0, pos / total))
     if not probs:
@@ -197,8 +212,8 @@ def music_curve(video, progress, cancel=lambda: False):
     return np.concatenate(probs), np.concatenate(levels)
 
 
-def find_songs(prob, level, step=STEP * HOP / SR):
-    """음악 확률 곡선에서 곡 구간을 찾는다. [(시작초, 끝초)]"""
+def find_music(prob, level, step=STEP * HOP / SR):
+    """음악이 나오는 구간. [(시작초, 끝초)] 대기 음악과 노래가 한 덩어리일 수 있어 sung_songs로 다시 나눈다."""
     if not len(prob):
         return []
     quiet = level < np.percentile(level, 90) - 45  # 아주 조용한 곳은 판단하지 않는다
@@ -230,39 +245,112 @@ def find_songs(prob, level, step=STEP * HOP / SR):
             joined[-1][1] = b
         else:
             joined.append([a, b])
-    out = []
-    for a, b in joined:
-        if b - a >= MIN_SONG:
-            out += split_medley(a, b, level, step)
-    return [(max(0.0, a - PAD), b + PAD) for a, b in out]
+    end = len(p) * step
+    return [(max(0.0, a - PAD), min(end, b + PAD)) for a, b in joined if b - a >= MIN_SONG * 0.75]
 
 
-def split_medley(a, b, level, step):
-    """쉬지 않고 이어 부른 곡들을 곡 사이의 짧은 조용한 틈에서 나눈다."""
-    if b - a < 2 * MIN_SONG + 30:
-        return [(a, b)]
-    lv = level[int(a / step):int(b / step)]
-    loud = np.percentile(lv, 70)
-    quiet = lv < loud - 20
-    # 1.5초 넘게 조용한 곳의 가운데. 곡 앞뒤 1분 안의 틈은 곡 안의 쉼일 가능성이 커서 보지 않는다
-    gaps, i = [], 0
-    while i < len(quiet):
-        if quiet[i]:
-            j = i
-            while j < len(quiet) and quiet[j]:
-                j += 1
-            if (j - i) * step >= 1.5:
-                gaps.append((a + (i + j) / 2 * step, (j - i) * step))
-            i = j
+def _runs(mask, least):
+    """True가 least칸 넘게 이어지는 곳들 [(시작칸, 끝칸)]."""
+    edge = np.flatnonzero(np.diff(np.concatenate([[0], mask.astype(np.int8), [0]])))
+    return [(a, b) for a, b in zip(edge[::2], edge[1::2]) if b - a >= least]
+
+
+def sung_songs(start, prob, level, kinds, voice, step=STEP * HOP / SR):
+    """음악 구간 하나를 '목소리로 부르는 곳'을 보고 곡으로 나눈다: (곡들, 뺀 구간들[(시작초, 끝초)]).
+
+    prob, level: 이 구간의 음악 확률과 소리 크기. kinds, voice: 뽑아낸 목소리만의 말/음악/잡음 확률과 크기.
+    반주만 나오는 대기 음악은 목소리가 없으므로 빠지고, 붙어 있던 노래와도 갈라진다.
+    """
+    n = min(len(prob), len(voice))
+    prob, level, kinds, voice = prob[:n], level[:n], kinds[:n], voice[:n]
+    sec = lambda x: int(round(x / step))  # noqa: E731
+    whole = (start, start + n * step)
+    # 환호는 목소리로 뽑히기도 하므로 잡음으로 보이는 곳은 뺀다
+    on = (voice - level > VOICE_DB) & (kinds[:, 2] < 0.7) & (voice > np.percentile(level, 90) - 30) if n else np.zeros(0, bool)
+    if n:  # 반주를 깔고 하는 말: 15초쯤 묶어 봐서 목소리는 말이고 전체 소리도 음악이 뚜렷하지 않으면 뺀다(랩은 남는다)
+        flat = np.ones(min(n, sec(15)))
+        near = lambda x: np.convolve(x, flat, "same")  # noqa: E731
+        on &= ~((near(kinds[:, 0] * on) > 1.3 * near(kinds[:, 1] * on)) & (near(prob) < 0.7 * near(np.ones(n))))
+        # 악기 소리가 잠깐 목소리로 잘못 뽑힌 곳: 앞뒤 20초 중 부르는 때가 15%도 안 되면 뺀다
+        wide = np.concatenate([[0], np.cumsum(on)])
+        i = np.arange(n)
+        a, b = np.maximum(0, i - sec(10)), np.minimum(n, i + sec(10))
+        on &= (wide[b] - wide[a]) / (b - a) >= 0.15
+    blocks = _runs(on, sec(0.6))
+    if not blocks:
+        return [], [whole]
+    # 곡 사이의 흔적: 박수나 말(음악이 아닌 소리)이 3초, 또는 아주 조용한 곳이 1.2초
+    smooth = np.convolve(prob, np.ones(5) / 5, "same")
+    # 조용한 곳은 앞뒤 30초의 보통 크기와 견준다(작게 부르는 곡이 큰 곡 옆에 있어도 토막 나지 않게)
+    one = sec(1.0)
+    mid = np.array([np.median(level[i:i + one]) for i in range(0, n, one)])
+    usual = lambda x: np.percentile(x, 60) if len(x) else np.inf  # noqa: E731
+    loud = np.array([min(usual(mid[max(0, i - 30):i]), usual(mid[i + 1:i + 31])) for i in range(len(mid))])
+    loud = np.repeat(np.where(np.isfinite(loud), loud, usual(mid)), one)[:n]
+    silent = _runs(level < loud - 22, sec(1.2))
+    breaks = sorted(_runs(smooth < 0.35, sec(3.0)) + silent)
+
+    def between(a, b):
+        return [(max(x, a), min(y, b)) for x, y in breaks if min(y, b) - max(x, a) >= sec(1.0)]
+
+    parts = [list(blocks[0])]  # 한 곡으로 보는 목소리의 처음과 끝
+    for a, b in blocks[1:]:
+        gap = (a - parts[-1][1]) * step
+        still = gap >= 2.0 and any(y - x >= sec(1.5) for x, y in silent if x < a and y > parts[-1][1])  # 쉬지 않고 이은 곡
+        if gap >= LONG_GAP or still or gap >= 4.0 and between(parts[-1][1], a):
+            parts.append([a, b])
         else:
-            i += 1
-    cuts = []
-    for t, length in sorted(gaps, key=lambda g: -g[1]):  # 긴 틈부터
-        if all(abs(t - c) >= MIN_SONG for c in cuts) and t - a >= MIN_SONG and b - t >= MIN_SONG:
-            cuts.append(t)
-    cuts.sort()
-    edges = [a, *cuts, b]
-    return [(edges[k], edges[k + 1]) for k in range(len(edges) - 1)]
+            parts[-1][1] = b
+    k = 0
+    while len(parts) > 1 and k < len(parts):  # 곡 안의 멈춤 때문에 떨어진 짧은 토막은 가까운 쪽에 붙인다
+        a, b = parts[k]
+        near = [((parts[j][0] - b if j > k else a - parts[j][1]) * step, j) for j in (k - 1, k + 1) if 0 <= j < len(parts)]
+        gap, j = min(near)
+        if gap < 20 and (b - a) * step < 40 or gap < 8 and (b - a) * step < MIN_SONG:
+            parts[min(j, k)] = [min(a, parts[j][0]), max(b, parts[j][1])]
+            del parts[max(j, k)]
+            k = 0
+        else:
+            k += 1
+    songs, taken = [], []
+    for k, (a, b) in enumerate(parts):
+        before = parts[k - 1][1] if k else 0
+        after = parts[k + 1][0] if k + 1 < len(parts) else n
+        lo, hi = max(before, a - sec(INTRO)), min(after, b + sec(OUTRO))
+        cut = between(lo, a)
+        if cut:
+            lo = cut[-1][1]
+        elif lo == before and k:
+            lo = (before + a) // 2
+        elif lo > 0:  # 흔적이 없으면 가장 조용한 곳에서 시작한다
+            lo += int(np.argmin(np.convolve(level[lo:a], np.ones(5) / 5, "same"))) if a - lo > 5 else 0
+        cut = between(b, hi)
+        if cut:
+            hi = cut[0][0]
+        elif hi == after and k + 1 < len(parts):
+            hi = (b + after) // 2
+        sung = on[a:b]
+        if (hi - lo) * step < MIN_SONG or sung.sum() * step < 20 or sung.mean() < 0.2:
+            continue  # 너무 짧거나 거의 부르지 않는다
+        taken.append((lo, hi))
+        songs.append((Song(max(whole[0], start + lo * step - PAD), min(whole[1], start + hi * step + PAD),
+                           sing=start + a * step), float(np.median(level[a:b][sung]))))
+    left, pos = [], 0
+    for lo, hi in [*taken, (n, n)]:
+        if (lo - pos) * step >= 30:
+            left.append((start + pos * step, start + lo * step))
+        pos = hi
+    return songs, left
+
+
+def mark_quiet(found):
+    """다른 곡보다 훨씬 작게 나온 곡은 녹음된 노래를 튼 대기 음악일 수 있어 표시한다. found: [(Song, 크기 dB)]"""
+    if len(found) >= 3:
+        usual = np.median([lv for _, lv in found])
+        for song, lv in found:
+            if lv < usual - 9:
+                song.doubt = "소리가 작음, 대기 음악일 수 있음"
+    return [s for s, _ in found]
 
 
 # ---------------------------------------------------------------- 곡 제목 찾기
