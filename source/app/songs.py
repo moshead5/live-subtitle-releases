@@ -288,15 +288,19 @@ def sung_songs(start, prob, level, kinds, voice, step=STEP * HOP / SR):
     loud = np.array([min(usual(mid[max(0, i - 30):i]), usual(mid[i + 1:i + 31])) for i in range(len(mid))])
     loud = np.repeat(np.where(np.isfinite(loud), loud, usual(mid)), one)[:n]
     silent = _runs(level < loud - 22, sec(1.2))
+    pause = silent + _runs((level < loud - 12) & (smooth < 0.35), sec(1.4))  # 쉬지 않고 이은 두 곡 사이의 짧은 틈
     breaks = sorted(_runs(smooth < 0.35, sec(3.0)) + silent)
 
     def between(a, b):
         return [(max(x, a), min(y, b)) for x, y in breaks if min(y, b) - max(x, a) >= sec(1.0)]
 
+    def paused(a, b):
+        return any(min(y, b) - max(x, a) >= sec(1.2) for x, y in pause)
+
     parts = [list(blocks[0])]  # 한 곡으로 보는 목소리의 처음과 끝
     for a, b in blocks[1:]:
         gap = (a - parts[-1][1]) * step
-        still = gap >= 2.0 and any(y - x >= sec(1.5) for x, y in silent if x < a and y > parts[-1][1])  # 쉬지 않고 이은 곡
+        still = gap >= 2.0 and paused(parts[-1][1], a)
         if gap >= LONG_GAP or still or gap >= 4.0 and between(parts[-1][1], a):
             parts.append([a, b])
         else:
@@ -304,8 +308,12 @@ def sung_songs(start, prob, level, kinds, voice, step=STEP * HOP / SR):
     k = 0
     while len(parts) > 1 and k < len(parts):  # 곡 안의 멈춤 때문에 떨어진 짧은 토막은 가까운 쪽에 붙인다
         a, b = parts[k]
-        near = [((parts[j][0] - b if j > k else a - parts[j][1]) * step, j) for j in (k - 1, k + 1) if 0 <= j < len(parts)]
-        gap, j = min(near)
+        near = []  # 뚜렷이 끊긴 쪽보다 이어진 쪽에 먼저 붙인다
+        for j in (k - 1, k + 1):
+            if 0 <= j < len(parts):
+                x, y = (b, parts[j][0]) if j > k else (parts[j][1], a)
+                near.append((paused(x, y), (y - x) * step, j))
+        _, gap, j = min(near)
         if gap < 20 and (b - a) * step < 40 or gap < 8 and (b - a) * step < MIN_SONG:
             parts[min(j, k)] = [min(a, parts[j][0]), max(b, parts[j][1])]
             del parts[max(j, k)]

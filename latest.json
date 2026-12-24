@@ -1,9 +1,9 @@
 {
-  "version": "1.12.1",
+  "version": "1.12.2",
   "runtime": 1,
-  "file": "app-1.12.1.zip",
+  "file": "app-1.12.2.zip",
   "notes": "라이브 나누기: 목소리로 부르는 곳만 곡으로 나눔(대기 음악 제외), 여기서 나누기, 뺀 음악 보기",
-  "sha256": "bca9144c19069d12e79101efe00a382adce43aa12f310d7b89841289cb2d70f1",
+  "sha256": "7da811e4fdb6a31df4c786e0e98d269e4a85a3e482c46db7c8539754b1705762",
   "exe_url": "",
   "exe_sha256": ""
 }
