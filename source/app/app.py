@@ -217,6 +217,7 @@ class Window(QMainWindow):
 
         self.save_timer = QTimer(self, interval=2000)
         self.save_timer.timeout.connect(self.autosave)
+        self.save_timer.timeout.connect(self.save_lists)
         self.save_timer.start()
         self.show_recent()
 
@@ -230,7 +231,11 @@ class Window(QMainWindow):
         self.sync_style_widgets()
         self.apply_timefmt()
         self.refresh()
-        self.set_status("영상을 고르고 가사를 붙여 넣으세요.", 0)
+        self.load_lists()
+        self.refresh_jobs(0)
+        n = len(self.jobs)
+        self.set_status("영상을 고르고 가사를 붙여 넣으세요."
+                        + (f" 지난번 '여러 곡 작업' 목록 {n}곡도 그대로 있습니다." if n else ""), 0)
 
     # ------------------------------------------------ 화면 구성
 
@@ -310,8 +315,7 @@ class Window(QMainWindow):
 
     def untouched(self):
         return (time.monotonic() - self.opened < 120 and not self.busy and not self.video
-                and self.pages.currentIndex() == 0 and not self.t_lyrics.toPlainText().strip()
-                and not getattr(self, "jobs", None))
+                and self.pages.currentIndex() == 0 and not self.t_lyrics.toPlainText().strip())
 
     def apply_update(self):
         if self.busy:
@@ -320,6 +324,7 @@ class Window(QMainWindow):
 
         def go(_=None):
             self.autosave()
+            self.save_lists()
             core.shutdown()
             updater.restart()
             os._exit(0)
@@ -968,6 +973,7 @@ class Window(QMainWindow):
         picked = 0 <= r < len(self.jobs)
         self.b_job_add.setEnabled(idle)
         self.b_job_del.setEnabled(idle and picked)
+        self.b_job_clear.setEnabled(idle and any(j["done"] for j in self.jobs))
         self.b_job_open.setEnabled(idle and picked and self.jobs[r]["done"])
         self.t_job.setEnabled(idle and picked)
         self.k_job_burn.setEnabled(idle)
@@ -1250,6 +1256,7 @@ class Window(QMainWindow):
     def show_live(self):
         self.player.pause()
         self.pages.setCurrentIndex(3)
+        self.wake_live()
         self.update_buttons()
 
     def load_srt(self):
@@ -1482,6 +1489,7 @@ class Window(QMainWindow):
 
     def build_live(self):
         self.live_video, self.live_songs, self.live_left = None, [], []
+        self.live_waiting, self.lists_text = None, ""  # 지난번 목록(화면을 열 때 불러온다), 마지막으로 저장한 내용
         left = QVBoxLayout()
         top = QHBoxLayout()
         top.addWidget(label("라이브 나누기", "head"))
@@ -1581,6 +1589,7 @@ class Window(QMainWindow):
         if not path:
             return
         self.live_video, self.live_songs, self.live_saved, self.live_left = Path(path), [], [], []
+        self.live_waiting = None
         self.l_live.setText(self.live_video.name)
         self.live_player.setSource(QUrl.fromLocalFile(str(self.live_video)))
         self.refresh_live()
@@ -1806,6 +1815,72 @@ class Window(QMainWindow):
         self.show_batch()
         self.set_status("가사를 찾은 곡은 원문 가사가 들어가 있습니다. 발음, 번역이 필요하면 덧붙이세요.", 0)
 
+    # ------------------------------------------------ 목록 기억하기 (여러 곡 작업, 라이브 나누기)
+
+    def save_lists(self):
+        """두 목록을 파일에 남겨, 앱을 껐다 켜도 이어서 할 수 있게 한다. 바뀌었을 때만 쓴다."""
+        live = self.live_waiting
+        if live is None and self.live_video:
+            order = {id(x): i for i, x in enumerate(self.live_songs)}
+            live = {"video": str(self.live_video), "songs": [asdict(x) for x in self.live_songs],
+                    "left": [list(map(float, x)) for x in self.live_left], "setlist": self.t_setlist.toPlainText(),
+                    "saved": [[str(f), order[id(x)]] for f, x in self.live_saved if id(x) in order]}
+        text = json.dumps({"jobs": [{**j, "video": str(j["video"])} for j in self.jobs],
+                           "burn": self.k_job_burn.isChecked(), "live": live}, ensure_ascii=False)
+        if text == self.lists_text:
+            return
+        try:
+            path = SETTINGS.with_name("lists.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+            self.lists_text = text
+        except OSError:
+            pass  # 다음 번에 다시 해 본다
+
+    def load_lists(self):
+        try:
+            d = json.loads(SETTINGS.with_name("lists.json").read_text(encoding="utf-8"))
+            for j in d.get("jobs", []):
+                state, done = str(j.get("state", "대기")), bool(j.get("done"))
+                if state == "작업 중":  # 하던 중에 꺼졌으면 처음부터 다시 한다
+                    state = "대기"
+                self.jobs.append({"video": Path(j["video"]), "lyrics": str(j.get("lyrics", "")), "state": state,
+                                  "done": done})
+            self.k_job_burn.setChecked(bool(d.get("burn")))
+            if isinstance(d.get("live"), dict) and d["live"].get("video"):
+                self.live_waiting = d["live"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
+    def wake_live(self):
+        """지난번에 하던 라이브 나누기를 화면을 처음 열 때 불러온다."""
+        d, self.live_waiting = self.live_waiting, None
+        if not d or self.live_video:
+            return
+        if not Path(d["video"]).is_file():
+            self.live_waiting = d  # 외장 디스크가 빠져 있을 수도 있으니 지우지 않는다
+            self.set_status(f"지난번 라이브 영상을 찾을 수 없습니다: {d['video']}", 0)
+            return
+        try:
+            known = songs.Song.__dataclass_fields__
+            found = [songs.Song(**{k: v for k, v in x.items() if k in known}) for x in d.get("songs", [])]
+            left = [(float(a), float(b)) for a, b in d.get("left", [])]
+            saved = [(Path(f), found[i]) for f, i in d.get("saved", []) if Path(f).is_file()]
+        except (TypeError, ValueError, IndexError, AttributeError):
+            return
+        self.open_live(d["video"])
+        self.live_songs, self.live_left, self.live_saved = found, left, saved
+        self.t_setlist.setPlainText(str(d.get("setlist", "")))
+        self.refresh_live(0)
+        if found:
+            self.set_status(f"지난번에 나눈 {len(found)}곡을 불러왔습니다.", 0)
+
+    def remove_done(self):
+        self.jobs = [j for j in self.jobs if not j["done"]]
+        self.refresh_jobs(0)
+
     def build_batch(self):
         left = QVBoxLayout()
         left.addWidget(label("여러 곡 작업", "head"))
@@ -1834,7 +1909,9 @@ class Window(QMainWindow):
         self.b_job_del = self.button("목록에서 빼기", self.remove_job)
         self.b_job_open = self.button("편집으로 열기", lambda: self.open_job(self.t_jobs.currentRow()),
                                       "완성된 곡을 편집 화면에서 엽니다.")
-        for b in (self.b_job_add, self.b_job_del, self.b_job_open):
+        self.b_job_clear = self.button("끝난 곡 빼기", self.remove_done,
+                                       "끝난 곡을 목록에서만 뺍니다. 만든 자막과 영상은 그대로 있습니다.")
+        for b in (self.b_job_add, self.b_job_del, self.b_job_clear, self.b_job_open):
             row.addWidget(b)
         row.addStretch(1)
         left.addLayout(row)
@@ -1870,6 +1947,11 @@ class Window(QMainWindow):
                     lyrics = core.read_text(txt)
                 except (core.AppError, OSError):
                     pass
+            old = core.load_project(core.project_path(AUTOSAVE, p))
+            if old and old["cues"]:  # 전에 만들어 둔 자막이 있으면 다시 만들지 않고 바로 열 수 있게 한다
+                self.jobs.append({"video": p, "lyrics": old["lyrics"] or lyrics, "done": True,
+                                  "state": f"만들어 둔 자막 {len(old['cues'])}줄 있음 (가사를 고치면 다시 만듭니다)"})
+                continue
             self.jobs.append({"video": p, "lyrics": lyrics, "state": "대기", "done": False})
         self.refresh_jobs(len(self.jobs) - 1)
 
@@ -2639,6 +2721,7 @@ class Window(QMainWindow):
         else:
             self.cancel = True
             self.autosave()
+            self.save_lists()
             core.shutdown()
             e.accept()
             os._exit(0)

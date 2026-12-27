@@ -1,9 +1,9 @@
 {
-  "version": "1.12.3",
+  "version": "1.12.4",
   "runtime": 1,
-  "file": "app-1.12.3.zip",
-  "notes": "타임라인에서 자막을 잡아 길이 그대로 어디로든 옮기기",
-  "sha256": "5e8f175b3313814fdf00f3489a8d952a1e24bfade5a3ce0d9475e326e0375f82",
+  "file": "app-1.12.4.zip",
+  "notes": "여러 곡 작업과 라이브 나누기 목록이 앱을 껐다 켜도 남아 있음, 끝난 곡 빼기",
+  "sha256": "2acc6f9dc544a5c3b09c667a6ecbcaf829fbb9584559dcfff968aa075c324e25",
   "exe_url": "",
   "exe_sha256": ""
 }
