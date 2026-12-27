@@ -502,7 +502,8 @@ class Timeline(QWidget):
         for i, q in enumerate(self.cues):
             x1, x2 = self.x(q.start), self.x(q.end)
             if x1 <= x <= x2:
-                edge = min(self.EDGE, (x2 - x1) / 4)
+                # 작은 블록은 양 끝을 좁게 잡아, 웬만하면 옮기기로 잡히게 한다
+                edge = 0 if x2 - x1 < 18 else min(self.EDGE, (x2 - x1) / 6)
                 return i, "start" if x - x1 < edge else "end" if x2 - x < edge else "move"
         return -1, ""
 
@@ -592,16 +593,19 @@ class Timeline(QWidget):
             if abs(self.t(x) - t0) * self.px() < 4:
                 return  # 그냥 누른 것은 이동으로 치지 않는다
             self.active = True
+            self.base = list(self.cues)  # 끌면서 순서가 바뀌므로 처음 상태를 기준으로 맞춘다
             self.drag_started.emit()
         # 끄는 동안 화면이 넘어가도 맞도록 픽셀이 아니라 시각의 차이로 옮긴다
         t = (end if part == "end" else start) + (self.t(x) - t0)
         self.snap_x = None
         if not mods & Qt.AltModifier:
-            marks = [self.pos] + [m for k, q in enumerate(self.cues) if k not in group and abs(k - i) < 3
-                                  for m in (q.start, q.end)]
-            near = min(marks, key=lambda m: abs(m - t))
-            if abs(near - t) * self.px() < 7:
-                t, self.snap_x = near, self.x(near)
+            marks = [self.pos] + [m for k, q in enumerate(self.base) if k not in group for m in (q.start, q.end)]
+            tries = [(abs(m - t), m, m) for m in marks]
+            if part == "move":  # 옮길 때는 끝도 다른 자막에 맞춰 붙는다
+                tries += [(abs(m - t - (end - start)), m - (end - start), m) for m in marks]
+            far, near, mark = min(tries)
+            if far * self.px() < 7:
+                t, self.snap_x = near, self.x(mark)
         self.dragged.emit(i, part, max(0.0, t))
 
     def scrub(self, x):

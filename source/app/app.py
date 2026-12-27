@@ -2351,7 +2351,7 @@ class Window(QMainWindow):
         self.e_start.selectAll()
 
     def on_drag_start(self):
-        self.before_drag = [replace(c) for c in self.cues]
+        self.before_drag, self.drag_rows = [replace(c) for c in self.cues], None
         self.snapshot()
 
     def on_drag(self, i, part, t):
@@ -2360,24 +2360,23 @@ class Window(QMainWindow):
             return
         self.cues = [replace(c) for c in self.before_drag]
         group = self.line.press[6] if self.line.press and len(self.line.press) > 6 else {i}
-        if part == "move" and len(group) > 1:  # 고른 줄들을 간격 그대로 함께 옮긴다
+        if part == "move":  # 길이와 간격 그대로 어디로든 옮긴다
             moved = [self.cues[k] for k in group]
-            core.move_group(self.cues, group, t - self.before_drag[i].start)
+            core.move_free(self.cues, group, t - self.before_drag[i].start, self.line.total or float("inf"))
             for c in moved:
                 c.review = ""
             self.line.cues = self.cues
             rows = [k for k, c in enumerate(self.cues) if any(c is m for m in moved)]
-            self.line.selected = set(rows)
-            first = self.cues[rows[0]]
-            for w, v in ((self.e_start, first.start), (self.e_end, self.cues[rows[-1]].end),
-                         (self.e_len, self.cues[rows[-1]].end - first.start)):
+            self.line.selected = self.drag_rows = set(rows)
+            first, last = self.cues[rows[0]], self.cues[rows[-1]]
+            for w, v in ((self.e_start, first.start), (self.e_end, last.end), (self.e_len, last.end - first.start)):
                 w.show_value(v)
             self.line.update()
             return
         if part == "end":
             core.place(self.cues, i, end=t)
         else:
-            core.place(self.cues, i, start=t, keep_length=part == "move")
+            core.place(self.cues, i, start=t, keep_length=False)
         self.cues[i].review = ""
         self.line.cues = self.cues
         c = self.cues[i]
@@ -2386,7 +2385,8 @@ class Window(QMainWindow):
         self.line.update()
 
     def on_drag_done(self):
-        self.refresh()
+        rows, self.drag_rows = self.drag_rows, None
+        self.refresh(sorted(rows) if rows else None)  # 순서가 바뀌어도 옮긴 줄이 골라져 있게
 
     def set_time(self, start=None, end=None):
         r = self.row()

@@ -1492,6 +1492,40 @@ def place(cues, i, start=None, end=None, keep_length=True):
     c.end = max(c.start + MIN_LEN, min(c.end, nxt.start) if nxt else c.end)
 
 
+def move_free(cues, rows, d, limit=float("inf")):
+    """고른 줄들을 길이와 서로의 간격 그대로 d초 옮긴다. 다른 줄을 넘어가도 되고, 순서도 바뀔 수 있다.
+
+    옮긴 줄이 우선이라, 겹치는 다른 줄은 겹친 부분만 잘린다. 거의 다 덮이는 줄은 옮긴 줄 바로 뒤로 밀린다(지우지 않는다).
+    """
+    moved = [cues[r] for r in sorted(set(rows)) if 0 <= r < len(cues)]
+    if not moved:
+        return
+    d = max(-moved[0].start, min(d, max(0.0, limit - max(c.end for c in moved))))
+    for c in moved:
+        c.start += d
+        c.end += d
+    moved.sort(key=lambda c: c.start)
+    mine = {id(c) for c in moved}
+    least, prev = MIN_LEN - 1e-6, None
+    for c in sorted((c for c in cues if id(c) not in mine), key=lambda c: c.start):
+        s, e = c.start, c.end
+        if prev is not None and s < prev.start + least:  # 앞줄이 밀려 왔으면 순서를 지켜 따라 밀린다
+            s = prev.start + MIN_LEN
+            e = max(e, s + MIN_LEN)
+        for m in moved:
+            if s >= m.end - 1e-6 or e <= m.start + 1e-6:
+                continue
+            if m.start - s >= least:
+                e = m.start
+                break
+            s, e = m.end, e if e - m.end >= least else m.end + (e - s)
+        c.start, c.end = s, e
+        if prev is not None and prev.end > s:
+            prev.end = s
+        prev = c
+    cues.sort(key=lambda c: c.start)
+
+
 def move_group(cues, rows, d):
     """선택한 여러 줄을 함께 d초 옮긴다. 줄 사이 간격은 그대로 두고, 선택하지 않은 줄의 시작은 바꾸지 않는다.
 
